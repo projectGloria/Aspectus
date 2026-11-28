@@ -7,12 +7,12 @@ use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-pub const MAX_AHEAD: u8 = 5;
+pub const MAX_AHEAD: u8 = 2;
 
 const PLAYLIST_LIMIT: usize = 512 * 1024;
-const SEGMENT_LIMIT: usize = 4 * 1024 * 1024;
+const SEGMENT_LIMIT: usize = 2 * 1024 * 1024;
 const STREAM_PREFIX: usize = 512 * 1024;
-const PER_SHORT_LIMIT: usize = 8 * 1024 * 1024;
+const PER_SHORT_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_ATTEMPTS: u8 = 2;
 
 #[derive(Clone)]

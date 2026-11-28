@@ -20,7 +20,7 @@ type PlaylistCache = VecDeque<(String, Arc<str>)>;
 static PLAYLISTS: Mutex<PlaylistCache> = Mutex::new(VecDeque::new());
 
 pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
-    const MAX_BYTES: usize = 8 << 20;
+    const MAX_BYTES: usize = 2 << 20;
     if text.len() > MAX_BYTES / 2 || !text.starts_with("#EXTM3U") {
         return;
     }
@@ -29,7 +29,7 @@ pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
         return;
     }
     let mut bytes = text.len() + cache.iter().map(|(_, p)| p.len()).sum::<usize>();
-    while cache.len() >= 16 || bytes > MAX_BYTES {
+    while cache.len() >= 8 || bytes > MAX_BYTES {
         let Some((_, old)) = cache.pop_front() else { break };
         bytes -= old.len();
     }
@@ -171,7 +171,7 @@ pub(super) fn local_caption(url: &str) -> String {
 fn caption_body(id: u64, url: &str) -> Option<Arc<[u8]>> {
     type CaptionCache = VecDeque<(u64, Arc<[u8]>)>;
     static CACHE: Mutex<CaptionCache> = Mutex::new(VecDeque::new());
-    const MAX_CACHE: usize = 32 * 1024 * 1024;
+    const MAX_CACHE: usize = 4 * 1024 * 1024;
     if let Some(body) = CACHE.lock().iter().find(|(key, _)| *key == id).map(|(_, body)| body.clone()) {
         return Some(body);
     }
@@ -189,7 +189,7 @@ fn caption_body(id: u64, url: &str) -> Option<Arc<[u8]>> {
             return Some(old);
         }
         let mut size = cache.iter().map(|(_, b)| b.len()).sum::<usize>() + body.len();
-        while cache.len() >= 16 || size > MAX_CACHE {
+        while cache.len() >= 8 || size > MAX_CACHE {
             let Some((_, old)) = cache.pop_front() else { break };
             size -= old.len();
         }

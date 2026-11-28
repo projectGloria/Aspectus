@@ -507,13 +507,34 @@ pub fn open_external_at(id: &str, time: f64, cx: &mut App) {
     .detach();
 }
 
-/// The external player "Automatic" would use: VLC or mpv when installed.
+/// The external player "Automatic" would use: mpv or VLC when installed.
 pub fn detect_player() -> Option<(&'static str, String)> {
     let on_path = |exe: &str| -> Option<String> {
         let name = if cfg!(windows) { format!("{exe}.exe") } else { exe.to_string() };
         std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&name)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
     };
     let mut found: Vec<(&'static str, String)> = Vec::new();
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = std::path::Path::new(&local).join("Programs").join("mpv").join("mpv.exe");
+            if p.is_file() {
+                found.push(("mpv", p.to_string_lossy().into_owned()));
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let p = std::path::Path::new(&profile).join("scoop").join("apps").join("mpv").join("current").join("mpv.exe");
+            if p.is_file() {
+                found.push(("mpv", p.to_string_lossy().into_owned()));
+            }
+        }
+        for fixed in [r"C:\Program Files\mpv\mpv.exe", r"C:\mpv\mpv.exe"] {
+            let p = std::path::Path::new(fixed);
+            if p.is_file() {
+                found.push(("mpv", fixed.to_string()));
+            }
+        }
+    }
+    found.extend(on_path("mpv").map(|p| ("mpv", p)));
     if cfg!(windows) {
         for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
             if let Some(root) = std::env::var_os(var) {
@@ -523,16 +544,8 @@ pub fn detect_player() -> Option<(&'static str, String)> {
                 }
             }
         }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let p = std::path::Path::new(&local).join("Programs").join("mpv").join("mpv.exe");
-            if p.is_file() {
-                found.push(("mpv", p.to_string_lossy().into_owned()));
-            }
-        }
     }
     found.extend(on_path("vlc").map(|p| ("VLC", p)));
-    found.extend(on_path("mpv").map(|p| ("mpv", p)));
-    found.extend(on_path("celluloid").map(|p| ("Celluloid", p)));
     found.into_iter().next()
 }
 
@@ -542,20 +555,6 @@ pub fn detect_player() -> Option<(&'static str, String)> {
 fn launch_external(id: &str, time: f64, custom: &str) -> anyhow::Result<String> {
     let info = streams::get_streams(id)?;
     let s = store::settings_snapshot();
-    // H.264 + AAC plays in every player
-    let (v, a) = streams::pick_formats(&info, s.default_quality, "h264", None);
-    let local = |f: &crate::api::types::StreamFormat| crate::player::proxy::local_url(&f.url, f.content_length, &f.mime);
-    let live = info.is_live || (info.video.is_empty() && info.muxed.is_empty());
-    let hls = info.hls_url.as_deref().map(|u| crate::player::proxy::local_hls(u, s.default_quality, None));
-    let (video, audio) = if live || info.hls_only {
-        (hls.clone().ok_or_else(|| anyhow::anyhow!("no stream for this video"))?, None)
-    } else {
-        match (v, a) {
-            (Some(v), a) => (local(v), a.map(local)),
-            (None, Some(a)) => (local(a), None),
-            _ => (info.muxed.last().map(local).ok_or_else(|| anyhow::anyhow!("no stream for this video"))?, None),
-        }
-    };
     // at the very end there's nothing left to play: start from the top
     let start = (time > 1.0 && (info.length_secs == 0 || time + 5.0 < info.length_secs as f64)).then_some(time as u64);
     let title = info.title.clone();
@@ -570,6 +569,21 @@ fn launch_external(id: &str, time: f64, custom: &str) -> anyhow::Result<String> 
         (n, custom.to_string())
     };
     let lower = exe.to_lowercase();
+    // mpv handles VP9/AV1/HDR natively; other players fall back to H.264 + AAC
+    let codec = if lower.contains("mpv") { s.codec_pref.as_str() } else { "h264" };
+    let (v, a) = streams::pick_formats(&info, s.default_quality, codec, None);
+    let local = |f: &crate::api::types::StreamFormat| crate::player::proxy::local_url(&f.url, f.content_length, &f.mime);
+    let live = info.is_live || (info.video.is_empty() && info.muxed.is_empty());
+    let hls = info.hls_url.as_deref().map(|u| crate::player::proxy::local_hls(u, s.default_quality, None));
+    let (video, audio) = if live || info.hls_only {
+        (hls.clone().ok_or_else(|| anyhow::anyhow!("no stream for this video"))?, None)
+    } else {
+        match (v, a) {
+            (Some(v), a) => (local(v), a.map(local)),
+            (None, Some(a)) => (local(a), None),
+            _ => (info.muxed.last().map(local).ok_or_else(|| anyhow::anyhow!("no stream for this video"))?, None),
+        }
+    };
     let mut cmd = Command::new(&exe);
     if lower.contains("vlc") {
         if let Some(a) = &audio {
@@ -841,6 +855,7 @@ fn repaint_while(flag: &'static AtomicBool, cx: &mut App) {
     .detach();
 }
 
+#[allow(dead_code)]
 fn download_github_asset((repo, release, name): (&str, &str, &str), dest: &std::path::Path) -> anyhow::Result<()> {
     download_github_asset_progress((repo, release, name), dest, None)
 }

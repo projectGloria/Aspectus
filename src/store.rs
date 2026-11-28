@@ -599,7 +599,7 @@ fn db() -> &'static Mutex<Connection> {
         let conn = open_checked(&data_dir().join("aspectus.db"));
         // WAL mode is crash-safe with synchronous=NORMAL and avoids an fsync
         // on every 5-second playback progress save.
-        conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
+        conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=0; {TABLES}"))
         .expect("init db");
         // built-in playlists
         let n: i64 = conn

@@ -34,6 +34,7 @@ pub struct Pal {
     pub chip: Hsla,
     pub chip_active_bg: Hsla,
     pub chip_active_fg: Hsla,
+    #[allow(dead_code)]
     pub overlay: Hsla,
 }
 
@@ -422,7 +423,9 @@ pub fn copy_text_to_clipboard(text: String, cx: &mut App) {
 }
 
 /// Brand colors of the Aspectus logo.
+#[allow(dead_code)]
 pub const BRAND_PINK: u32 = 0xF0307E;
+#[allow(dead_code)]
 pub const BRAND_VIOLET: u32 = 0x7A3CF5;
 
 /// The Aspectus app logo, in the current accent colour.

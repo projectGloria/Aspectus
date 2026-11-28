@@ -731,7 +731,6 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::display::mark_drawn();
         let a = self.app.read(cx);
         let music = super::music::state(cx);
         // music mode's "Now playing" shows the cover art unless the video is asked
@@ -801,6 +800,7 @@ pub struct AppView {
     images: Entity<crate::ui::image_cache::LruImageCache>,
     /// the playing video as the shell shows it (mini player title), so the shell
     /// re-renders only when that changes, never for a video frame
+    #[allow(dead_code)]
     shown_video: Option<(String, String, String)>,
     /// sidebar lists read from the database, refreshed when `store::generation` moves
     sidebar_cache: Option<SidebarData>,

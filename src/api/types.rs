@@ -107,6 +107,7 @@ pub struct DescriptionLink {
     pub url: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct WatchPlaylist {
     pub id: String,
@@ -157,6 +158,7 @@ pub struct CommentPage {
     pub(crate) account: Option<std::sync::Arc<()>>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct ChannelTab {
     pub title: String,
@@ -193,6 +195,7 @@ pub struct PlaylistPage {
     pub continuation: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct StreamFormat {
     pub itag: u32,
@@ -252,6 +255,7 @@ impl Storyboard {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct StreamInfo {
     pub id: String,

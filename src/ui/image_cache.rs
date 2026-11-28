@@ -11,11 +11,9 @@ use std::rc::Rc;
 use futures::channel::oneshot;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-/// Web images are decoded to at most this many pixels (854x480), keeping their
-/// shape: cards get 1280x720 thumbnails but draw them about 350 px wide, so
-/// decoding them whole took 3.7 MB each (and as much again on the GPU). Wide
-/// channel banners still come out about 1570 px wide.
-const MAX_PIXELS: u64 = 854 * 480;
+/// Web images are decoded to at most this many pixels (480x270), keeping their
+/// shape: cards render ~340 px wide, so larger decodes waste RAM and GPU VRAM.
+const MAX_PIXELS: u64 = 480 * 270;
 
 type LoadResult = Result<Arc<RenderImage>, ImageCacheError>;
 
@@ -128,8 +126,8 @@ fn fetch_decode(url: &str) -> anyhow::Result<Arc<RenderImage>> {
 /// off after this many frames, and shrunk further to fit a memory budget, so one
 /// GIF can't take much memory.
 const ANIM_MAX: u32 = 240;
-const ANIM_FRAMES: usize = 150;
-const ANIM_BUDGET: f32 = 6.0 * 1024.0 * 1024.0;
+const ANIM_FRAMES: usize = 60;
+const ANIM_BUDGET: f32 = 2.0 * 1024.0 * 1024.0;
 
 /// Every frame of an animated GIF or WebP (BGRA, scaled down), or None for a still image.
 fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
@@ -181,7 +179,7 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 }
 
 /// Decoded images above this are freed, least recently shown first.
-const BUDGET_BYTES: usize = 48 * 1024 * 1024;
+const BUDGET_BYTES: usize = 20 * 1024 * 1024;
 
 struct Entry {
     item: Slot,
@@ -247,14 +245,20 @@ impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
         let (g, t) = (self.gen_, self.tick);
-        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
+        let k = key(resource);
+        let e = self.items.entry(k).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
         e.used_gen = g;
         e.used_tick = t;
         let r = e.item.use_image(window);
+        let mut added_bytes = false;
         if e.bytes == 0 {
             if let Some(Ok(img)) = &r {
                 e.bytes = size_of(img);
+                added_bytes = true;
             }
+        }
+        if added_bytes && self.total() > BUDGET_BYTES * 3 / 2 {
+            self.evict_to(BUDGET_BYTES, Some(k), cx);
         }
         r
     }
@@ -263,6 +267,34 @@ impl ImageCache for LruImageCache {
 impl LruImageCache {
     fn total(&self) -> usize {
         self.items.values().map(|e| e.bytes).sum()
+    }
+
+    fn evict_to(&mut self, target: usize, keep: Option<u64>, cx: &mut App) -> bool {
+        let mut total = self.total();
+        if total <= target {
+            return false;
+        }
+        let mut old: Vec<(u64, u64, u64)> = self
+            .items
+            .iter()
+            .filter(|(k, _)| Some(**k) != keep)
+            .map(|(k, e)| (e.used_gen, e.used_tick, *k))
+            .collect();
+        old.sort_unstable();
+        let mut freed = false;
+        for (_, _, k) in old {
+            if total <= target {
+                break;
+            }
+            if let Some(e) = self.items.remove(&k) {
+                total = total.saturating_sub(e.bytes);
+                if let Some(Ok(img)) = e.item.get() {
+                    cx.drop_image(img, None);
+                }
+                freed = true;
+            }
+        }
+        freed
     }
 
     /// Frees images not drawn on the current page until the cache is within budget.

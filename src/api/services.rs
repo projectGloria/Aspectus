@@ -158,6 +158,7 @@ pub fn dearrow_thumbnail_url(video_id: &str, time: f64) -> String {
 
 // ───────────────────────── Return YouTube Dislike ─────────────────────────
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct Votes {
     pub likes: u64,

@@ -48,7 +48,8 @@ ISCC.exe /DAppVersion=0.1.0 installer\aspectus.iss
 ## Configuration & Data
 
 - Data directory: `%APPDATA%\Aspectus\` (`aspectus.db`, `settings.json`).
-- Override with `ASPECTUS_DATA_DIR` for portable profiles.
+- Custom `mpv` options: place an optional `mpv.conf` in `%APPDATA%\Aspectus\mpv.conf` (e.g. `hwdec`, `scale`, `deband`, `icc-profile-auto`) to override embedded `libmpv` defaults.
+- Override data dir with `ASPECTUS_DATA_DIR` for portable profiles.
 
 ## Attribution & License
 

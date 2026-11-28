@@ -144,6 +144,7 @@ struct Fns {
     command_async: unsafe extern "C" fn(*mut mpv_handle, u64, *mut *const c_char) -> c_int,
     observe_property: unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(*mut mpv_handle, f64) -> *mut mpv_event,
+    #[allow(dead_code)]
     wakeup: unsafe extern "C" fn(*mut mpv_handle),
     free: unsafe extern "C" fn(*mut c_void),
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
@@ -225,6 +226,23 @@ fn lib() -> Result<&'static (Library, Fns)> {
         }
         #[cfg(windows)]
         candidates.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/mpv/libmpv-2.dll")));
+        #[cfg(windows)]
+        {
+            let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                dirs_to_check.push(PathBuf::from(local).join("Programs").join("mpv"));
+            }
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                dirs_to_check.push(PathBuf::from(profile).join("scoop").join("apps").join("mpv").join("current"));
+            }
+            dirs_to_check.push(PathBuf::from(r"C:\Program Files\mpv"));
+            dirs_to_check.push(PathBuf::from(r"C:\mpv"));
+            for dir in dirs_to_check {
+                for name in LIBRARY_NAMES {
+                    candidates.push(dir.join(name));
+                }
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         candidates.extend(LIBRARY_NAMES.iter().map(PathBuf::from));
         open_library(candidates)
@@ -418,6 +436,7 @@ pub enum MpvEvent {
     Shutdown,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum PropValue {
     Double(f64),

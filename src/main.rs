@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
 mod assets;
-mod display;
 mod downloads;
 mod feed;
 mod i18n;
@@ -103,14 +102,12 @@ fn main() {
     // one running app: a second launch (e.g. a clicked aspectus: link) hands over and
     // exits before it opens the database the running one is using
     let arg = std::env::args().nth(1).unwrap_or_default();
-    if !display::relaunched() && links::forward_to_running(&arg) {
+    if links::forward_to_running(&arg) {
         return;
     }
     store::init();
     api::web::sweep_cookie_files();
     perf::mark("store");
-    display::choose();
-    perf::mark("display");
     let incoming = links::listen();
     perf::mark("links");
     gpui_kit::application()

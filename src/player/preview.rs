@@ -137,7 +137,7 @@ pub fn stop(cx: &mut App) {
     });
     // no preview for a while: close the preview player to give its memory back
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(Duration::from_secs(20)).await;
+        cx.background_executor().timer(Duration::from_secs(5)).await;
         let _ = cx.update(|cx| {
             preview(cx).update(cx, |p, _| {
                 if p.serial == serial {
@@ -206,7 +206,7 @@ impl Preview {
             ("osc", "no"),
             ("osd-level", "0"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "12MiB"),
+            ("demuxer-max-bytes", "4MiB"),
             ("network-timeout", "15"),
             ("hls-bitrate", "min"),
             ("user-agent", ua),
@@ -221,7 +221,7 @@ impl Preview {
             let _ = tx.unbounded_send(ev);
         })
         .ok()?;
-        m.set_render_size(640, 360);
+        m.set_render_size(480, 270);
         self.mpv = Some(m.clone());
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;

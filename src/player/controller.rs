@@ -39,8 +39,8 @@ pub enum KeyboardFeedback {
     Seek(f64),
 }
 
-const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
-const BACK_CACHE_SIZE: &str = "12MiB";
+const SEEK_DISK_CACHE_LIMIT: u64 = 64 * 1024 * 1024;
+const BACK_CACHE_SIZE: &str = "6MiB";
 
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
@@ -120,6 +120,7 @@ pub struct Player {
     playback_timing: Option<(&'static str, Instant)>,
     recovering_picture: bool,
     pub channel_id: Option<String>,
+    #[allow(dead_code)]
     pub last_activity: std::time::Instant,
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
@@ -355,9 +356,9 @@ impl Player {
             ("input-vo-keyboard", "no"),
             ("osc", "no"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "48MiB"),
+            ("demuxer-max-bytes", "20MiB"),
             ("demuxer-max-back-bytes", BACK_CACHE_SIZE),
-            ("demuxer-readahead-secs", "40"),
+            ("demuxer-readahead-secs", "20"),
             ("network-timeout", "20"),
             ("user-agent", ua),
             ("volume", &vol),
@@ -405,6 +406,24 @@ impl Player {
         }
         if let Ok(f) = std::env::var("ASPECTUS_MPV_LOG") {
             opts_owned.push(("log-file".into(), f));
+        }
+        // Apply user overrides from %APPDATA%\Aspectus\mpv.conf, keeping embedded vo/osc intact.
+        let user_conf = store::data_dir().join("mpv.conf");
+        if let Ok(text) = std::fs::read_to_string(&user_conf) {
+            for raw in text.lines() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                    continue;
+                }
+                let (k, v) = match line.split_once('=') {
+                    Some((k, v)) => (k.trim(), v.trim().trim_matches('"')),
+                    None => (line, "yes"),
+                };
+                if k.is_empty() || matches!(k, "vo" | "wid" | "osc" | "terminal" | "input-vo-keyboard" | "input-default-bindings") {
+                    continue;
+                }
+                opts_owned.push((k.to_string(), v.to_string()));
+            }
         }
         let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let t_init = std::time::Instant::now();
@@ -1688,7 +1707,7 @@ impl Player {
             if let Some(mpv) = &self.mpv {
                 // Write incoming packets to a temporary file while closing the gap.
                 // Their headers still use RAM even when the payload is on disk.
-                mpv.set("file-local-options/demuxer-max-back-bytes", if target.is_some() { "20MiB" } else { BACK_CACHE_SIZE });
+                mpv.set("file-local-options/demuxer-max-back-bytes", if target.is_some() { "12MiB" } else { BACK_CACHE_SIZE });
                 mpv.set("file-local-options/cache-on-disk", if target.is_some() { "yes" } else { "no" });
             }
         }
