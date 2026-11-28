@@ -4,7 +4,6 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=assets/aspectus.rc");
         println!("cargo:rerun-if-changed=assets/aspectus.ico");
-        println!("cargo:rerun-if-changed=assets/accent");
         let _ = embed_resource::compile("assets/aspectus.rc", embed_resource::NONE);
     }
 }

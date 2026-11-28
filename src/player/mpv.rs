@@ -521,10 +521,6 @@ unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
     shared.cv.notify_one();
 }
 
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct Block([u8; 64]);
-
 impl Mpv {
     /// Creates a player. `events` receives property changes and frame notifications.
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
@@ -653,9 +649,8 @@ impl Mpv {
             let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
                 let rc_ptr = rc_ptr;
                 let (_, f) = lib().unwrap();
-                let mut buf: Vec<Block> = Vec::new();
                 let mut last_size = (0u32, 0u32);
-                let fmt = CString::new("bgr0").unwrap();
+                let fmt = CString::new("bgra").unwrap();
                 loop {
                     {
                         let mut w = r.wake.lock();
@@ -677,13 +672,11 @@ impl Mpv {
                     let h = th.max(16);
                     let stride = w as usize * 4;
                     let bytes = stride * h as usize;
-                    let blocks = bytes.div_ceil(64);
-                    if (w, h) != last_size {
-                        // a new size reinterprets the old pixels at a different stride, which
-                        // shows up as streaks until mpv has a frame to draw: start from black
+                    let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
+                    if (w, h) != last_size || data.len() != bytes {
                         last_size = (w, h);
-                        buf.clear();
-                        buf.resize(blocks, Block([0; 64]));
+                        data.clear();
+                        data.resize(bytes, 0);
                     }
                     let mut size = [w as c_int, h as c_int];
                     let mut stride_v: usize = stride;
@@ -692,7 +685,7 @@ impl Mpv {
                         mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
-                        mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
+                        mpv_render_param { kind: RP_SW_POINTER, data: data.as_mut_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
                         mpv_render_param { kind: 0, data: std::ptr::null_mut() },
                     ];
@@ -706,22 +699,6 @@ impl Mpv {
                     if rc < 0 {
                         continue;
                     }
-                    // one pass: copy each pixel out with its padding byte set to opaque
-                    // (the buffer is 64-byte aligned, so reading it as u32 is fine)
-                    let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
-                    let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                    // a frame the UI never picked up gives its buffer back; otherwise a
-                    // fresh one, written once (not zeroed first: ~8 MB a frame at 1080p)
-                    let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
-                    data.clear();
-                    data.reserve_exact(bytes);
-                    for (d, s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
-                        for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
-                            o.write(b);
-                        }
-                    }
-                    // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
-                    data.set_len(bytes);
                     // Resizing the window and redrawing subtitles can both
                     // repaint the last picture while the decoder is stuck.
                     let new_picture = if info_result >= 0 {
