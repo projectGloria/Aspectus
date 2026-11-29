@@ -21,10 +21,11 @@ pub fn normalize(arg: &str) -> String {
             return format!("https://www.youtube.com/watch?v={v}");
         }
     }
-    if rest.starts_with("http:") || rest.starts_with("https:") {
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("http:") || lower.starts_with("https:") {
         // "https:/www…" when a browser collapsed the slashes
         let (scheme, tail) = rest.split_once(':').unwrap_or(("https", ""));
-        return format!("{scheme}://{}", tail.trim_start_matches('/'));
+        return format!("{}://{}", scheme.to_ascii_lowercase(), tail.trim_start_matches('/'));
     }
     format!("https://{rest}")
 }
@@ -83,8 +84,11 @@ pub fn register_scheme() {
         use std::process::Command;
         let Ok(exe) = std::env::current_exe() else { return };
         let key = r"HKCU\Software\Classes\aspectus";
+        let reg_exe = std::env::var_os("SystemRoot")
+            .map(|r| std::path::PathBuf::from(r).join("System32").join("reg.exe"))
+            .unwrap_or_else(|| std::path::PathBuf::from("reg.exe"));
         let reg = |args: &[&str]| {
-            let mut c = Command::new("reg");
+            let mut c = Command::new(&reg_exe);
             c.args(args);
             crate::api::streams::hide_window(&mut c);
             c.output().map(|o| o.status.success()).unwrap_or(false)

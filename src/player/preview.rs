@@ -229,10 +229,14 @@ impl Preview {
             while let Some(ev) = rx.next().await {
                 let mut frame = false;
                 let mut started = false;
+                let mut pos = None;
+                let mut dur = None;
                 for e in std::iter::once(ev).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                     match e {
                         MpvEvent::Frame => frame = true,
                         MpvEvent::PlaybackRestart => started = true,
+                        MpvEvent::Prop("time-pos", crate::player::mpv::PropValue::Double(t)) => pos = Some(t),
+                        MpvEvent::Prop("duration", crate::player::mpv::PropValue::Double(d)) => dur = Some(d),
                         MpvEvent::Shutdown => return,
                         _ => {}
                     }
@@ -240,6 +244,12 @@ impl Preview {
                 let ok = this.update(cx, |p, cx| {
                     if started {
                         p.ready = p.id.is_some();
+                    }
+                    if let Some(t) = pos {
+                        p.pos = t;
+                    }
+                    if let Some(d) = dur {
+                        p.dur = d;
                     }
                     if frame {
                         p.on_frame(cx);
@@ -282,8 +292,6 @@ impl Preview {
             // a late frame of the previous video
             return;
         }
-        self.pos = m.get_f64("time-pos").unwrap_or(self.pos);
-        self.dur = m.get_f64("duration").unwrap_or(self.dur);
         if self.id.is_none() {
             return;
         }

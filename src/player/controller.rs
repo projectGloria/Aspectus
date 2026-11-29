@@ -108,6 +108,7 @@ pub struct Player {
     pub auto_crop: super::aspect::AutoCrop,
     pub loop_video: bool,
     load_serial: u64,
+    awaiting_streams: bool,
     last_progress_save: f64,
     history_report: Option<crate::api::web::PlaybackReport>,
     pub storyboard: Option<Storyboard>,
@@ -255,6 +256,7 @@ impl Player {
             auto_crop: Default::default(),
             loop_video: s.loop_video,
             load_serial: 0,
+            awaiting_streams: false,
             history_report: None,
             last_progress_save: 0.0,
             storyboard: None,
@@ -332,7 +334,9 @@ impl Player {
     pub(crate) fn release_tab_engine(&mut self, cx: &mut Context<Self>) {
         self.stop(cx);
         self.engine_generation += 1;
-        self.mpv = None;
+        if let Some(m) = self.mpv.take() {
+            std::thread::spawn(move || drop(m));
+        }
     }
 
     fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
@@ -545,6 +549,9 @@ impl Player {
                 }
             }
             MpvEvent::FileLoaded => {
+                if self.awaiting_streams {
+                    return;
+                }
                 if self.video.as_ref().is_some_and(|v| v.is_short) {
                     self.cache_time = 0.0;
                 }
@@ -555,6 +562,9 @@ impl Player {
                 cx.notify();
             }
             MpvEvent::PlaybackRestart => {
+                if self.awaiting_streams {
+                    return;
+                }
                 self.frame_progress = None;
                 if !self.loading && !self.buffering && self.error.is_none() && self.streams.is_some() {
                     if let Some((action, started)) = self.playback_timing.take() {
@@ -566,6 +576,9 @@ impl Player {
                 cx.notify();
             }
             MpvEvent::EndFile { eof, error } => {
+                if self.awaiting_streams {
+                    return;
+                }
                 if let Some(e) = error {
                     if self.video.is_some() {
                         if self.loading && !self.fallback_tried {
@@ -582,6 +595,9 @@ impl Player {
                 cx.notify();
             }
             MpvEvent::Prop(name, val) => {
+                if self.awaiting_streams && name == "time-pos" {
+                    return;
+                }
                 // While frames are flowing, the frame event already redraws the player;
                 // only redraw for clock/cache updates when no video frames arrive.
                 let quiet = matches!(name, "time-pos" | "demuxer-cache-time" | "demuxer-cache-state")
@@ -899,7 +915,8 @@ impl Player {
         }
         let mut prompt = None;
         let mut in_mute = false;
-        for seg in self.segments.clone() {
+        let mut skipped_toasts: Vec<(f64, String, String)> = Vec::new();
+        for seg in &self.segments {
             let action = s.sb_actions.get(&seg.category).map(String::as_str).unwrap_or("off");
             if action == "off" || seg.action == "poi" || seg.action == "full" {
                 continue;
@@ -918,11 +935,14 @@ impl Player {
             match action {
                 "skip" if !self.skipped.contains(&seg.uuid) => {
                     self.skipped.insert(seg.uuid.clone());
+                    skipped_toasts.push((seg.start, seg.end.to_string(), seg.category.clone()));
                     let back_to = seg.start;
-                    self.seek_to(seg.end);
+                    let seg_end = seg.end;
+                    let seg_uuid = seg.uuid.clone();
+                    let seg_cat = seg.category.clone();
                     let server = s.sponsorblock_server.clone();
-                    let uuid = seg.uuid.clone();
-                    std::thread::spawn(move || services::sponsor_viewed(&server, &uuid));
+                    let uuid_net = seg_uuid.clone();
+                    std::thread::spawn(move || services::sponsor_viewed(&server, &uuid_net));
                     if s.sb_notify {
                         let weak = cx.entity().downgrade();
                         let mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)> = vec![(
@@ -935,7 +955,7 @@ impl Player {
                         )];
                         if !s.sb_user_id.is_empty() {
                             for (label, up) in [("Upvote", true), ("Downvote", false)] {
-                                let (server, uuid, user) = (s.sponsorblock_server.clone(), seg.uuid.clone(), s.sb_user_id.clone());
+                                let (server, uuid, user) = (s.sponsorblock_server.clone(), seg_uuid.clone(), s.sb_user_id.clone());
                                 actions.push((
                                     translate(label).into(),
                                     Arc::new(move |_, cx: &mut App| {
@@ -952,11 +972,17 @@ impl Player {
                                 ));
                             }
                         }
-                        crate::ui::toast_with_actions(cx, tf!("Skipped {0}", translate(services::sponsor_category_name(&seg.category))), actions);
+                        crate::ui::toast_with_actions(cx, tf!("Skipped {0}", translate(services::sponsor_category_name(&seg_cat))), actions);
                     }
+                    let _ = seg_end;
                 }
                 "ask" => prompt = Some(seg.clone()),
                 _ => {}
+            }
+        }
+        for (_, end_s, _) in skipped_toasts {
+            if let Ok(end_t) = end_s.parse::<f64>() {
+                self.seek_to(end_t);
             }
         }
         if in_mute != self.muted_by_sb {
@@ -1014,7 +1040,6 @@ impl Player {
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
         self.set_playback_ready(false, cx);
-        self.save_progress(true);
         self.finish_playback_history();
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
@@ -1023,6 +1048,7 @@ impl Player {
             return;
         };
         self.load_serial += 1;
+        self.awaiting_streams = true;
         self.fallback_tried = false;
         self.live_rejoins = 0;
         self.recovering_picture = false;
@@ -1048,6 +1074,9 @@ impl Player {
         self.channel_id = video.channel_id.clone();
         self.audio_track = None;
         if let Some(old) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+        for old in self.old_frames.drain(..) {
             cx.drop_image(old, None);
         }
         let _ = mpv.command(&["stop"]);
@@ -1330,6 +1359,7 @@ impl Player {
         }
         mpv.set("vid", if self.audio_only { "no" } else { "auto" });
         self.loading = true;
+        self.awaiting_streams = false;
         // mpv 0.38 added an index argument; older libmpv (Ubuntu 22.04's 0.34) takes options third
         let joined = opts.join(",");
         let res = mpv.command(&["loadfile", &src, "replace", "-1", &joined]).or_else(|_| mpv.command(&["loadfile", &src, "replace", &joined]));
@@ -1512,6 +1542,9 @@ impl Player {
         self.audio_only = on;
         store::update_settings(|s| s.audio_only = on);
         if let Some(old) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+        for old in self.old_frames.drain(..) {
             cx.drop_image(old, None);
         }
         let t = self.time;
@@ -1846,9 +1879,9 @@ impl Player {
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
         self.set_playback_ready(false, cx);
-        self.save_progress(true);
         self.finish_playback_history();
         self.load_serial += 1;
+        self.awaiting_streams = false;
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);
         }
@@ -1859,6 +1892,9 @@ impl Player {
         self.played_before.clear();
         self.reset_queue();
         if let Some(old) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+        for old in self.old_frames.drain(..) {
             cx.drop_image(old, None);
         }
         self.sync_idle(cx);
@@ -2307,6 +2343,14 @@ pub fn caption_font(key: &str) -> &'static str {
 pub fn mpv_color(rgb: u32, opacity: u32) -> String {
     let a = (opacity.min(100) * 255 + 50) / 100;
     format!("#{a:02X}{:06X}", rgb & 0xFFFFFF)
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        if let Some(m) = self.mpv.take() {
+            std::thread::spawn(move || drop(m));
+        }
+    }
 }
 
 fn mpv_media_title_option(title: &str) -> String {

@@ -750,7 +750,7 @@ impl Render for Shell {
         });
         // the same conditions as `AppView::render_mini_player` (fullscreen is a watch page)
         // in music mode the bar along the bottom takes the mini player's place
-        let mini = (!has_slot && !music.on && player(cx).read(cx).video.is_some()).then(|| {
+        let mini = (!has_slot && !music.on && crate::ui::pip::owner(cx).as_ref() != Some(&player(cx)) && player(cx).read(cx).video.is_some()).then(|| {
             let slot = cx.global::<crate::ui::slot::MiniSlot>().0.clone();
             crate::ui::slot::SlotFollower::with_slot(slot, a.mini_view.clone())
         });
@@ -825,6 +825,7 @@ pub struct AppView {
     subs_expanded: bool,
     /// downloads dropdown under the topbar button
     dl_panel: bool,
+    nav_serial: u64,
     _subs: Vec<Subscription>,
     had_video: bool,
 }
@@ -866,16 +867,20 @@ impl AppView {
             }
             InputEvent::Focus => {
                 this.show_suggestions = true;
+                this.suggestion_serial += 1;
                 let q = state.read(cx).value().to_string();
                 this.update_suggestions(q, cx);
             }
             InputEvent::Blur => {
                 // delay so clicks on suggestions register
+                let serial = this.suggestion_serial;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
                     let _ = this.update(cx, |a, cx| {
-                        a.show_suggestions = false;
-                        cx.notify();
+                        if a.suggestion_serial == serial {
+                            a.show_suggestions = false;
+                            cx.notify();
+                        }
                     });
                 })
                 .detach();
@@ -1078,6 +1083,7 @@ impl AppView {
             drawer_open: false,
             subs_expanded: false,
             dl_panel: false,
+            nav_serial: 0,
             space_down: false,
             _subs: subs,
         }
@@ -1494,18 +1500,29 @@ impl AppView {
                 let handle = acc.handle.clone();
                 let items = vec![
                     MenuItem::new("circle-user", label, |_, _| {}),
-                    MenuItem::new("square-user", t("Your channel"), move |_, cx| {
+                    MenuItem::new("square-user", t("Your channel"), move |window, cx| {
                         let Some(h) = handle.clone() else {
                             toast(cx, t("Channel handle unknown"));
                             return;
                         };
+                        let wh = window.window_handle();
+                        let app_weak = cx.try_global::<AppHandle>().map(|g| g.0.clone());
+                        let serial = app_weak
+                            .as_ref()
+                            .and_then(|w| w.upgrade())
+                            .map(|a| a.read(cx).nav_serial)
+                            .unwrap_or(0);
                         let url = format!("https://www.youtube.com/{}", if h.starts_with('@') { h } else { format!("@{h}") });
                         cx.spawn(async move |cx| {
                             let res = blocking(move || innertube::resolve_url(&url)).await;
                             let _ = cx.update(|cx| match res {
                                 Ok(innertube::ResolvedUrl::Channel(id)) => {
-                                    if let Some(w) = cx.active_window() {
-                                        let _ = w.update(cx, |_, window, cx| navigate(Route::Channel(id), window, cx));
+                                    let still_same = app_weak
+                                        .as_ref()
+                                        .and_then(|w| w.upgrade())
+                                        .is_none_or(|a| a.read(cx).nav_serial == serial);
+                                    if still_same {
+                                        let _ = wh.update(cx, |_, window, cx| navigate(Route::Channel(id), window, cx));
                                     }
                                 }
                                 _ => toast(cx, t("Could not open your channel")),
@@ -1551,6 +1568,7 @@ impl AppView {
             Route::Channel(id) | Route::Playlist(id) | Route::Watch { id, .. } if id.is_empty() => return,
             _ => {}
         }
+        self.nav_serial += 1;
         cx.set_global(OpenMenu(None));
         crate::player::preview::stop(cx);
         crate::ui::image_cache::on_navigate(cx);
@@ -1625,12 +1643,12 @@ impl AppView {
         cur.page = Some(self.page.clone());
         cur.history = std::mem::take(&mut self.history);
         cur.forward = std::mem::take(&mut self.forward);
+        self.space_down = false;
         if self.independent_tab_playback {
             player(cx).update(cx, |p, cx| {
                 p.end_boost();
                 p.set_foreground(false, cx);
             });
-            self.space_down = false;
             self.pending_watch_sync = None;
         }
         cur.playback = match &cur.route {
@@ -1751,10 +1769,10 @@ impl AppView {
     }
 
     /// A short name for a tab's page.
-    fn tab_label(route: &Route, cx: &App) -> String {
+    fn tab_label(route: &Route, tab_player: &Entity<Player>, cx: &App) -> String {
         match route {
             Route::Watch { id, .. } => {
-                let p = player(cx).read(cx);
+                let p = tab_player.read(cx);
                 p.video.as_ref().filter(|v| &v.id == id && !v.title.is_empty()).map(|v| v.title.clone()).unwrap_or_else(|| t("Video").into())
             }
             Route::Channel(id) => store::subscriptions().into_iter().find(|s| &s.channel_id == id).map(|s| s.name).unwrap_or_else(|| t("Channel").into()),
@@ -1818,7 +1836,9 @@ impl AppView {
             let pinned = self.tabs[i].pinned;
             let route = if active { self.route.clone() } else { self.tabs[i].route.clone() };
             let id = self.tabs[i].id;
-            let label = Self::tab_label(&route, cx);
+            let active_p = player(cx);
+            let tab_player = self.tabs[i].player.as_ref().unwrap_or(&active_p);
+            let label = Self::tab_label(&route, tab_player, cx);
             strip = strip.child(
                 div()
                     .id(("tab", id))
@@ -1944,12 +1964,17 @@ impl AppView {
 
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((r, p)) = self.history.pop() {
+            self.nav_serial += 1;
+            cx.set_global(OpenMenu(None));
+            crate::player::preview::stop(cx);
+            self.drawer_open = false;
+            crate::ui::image_cache::on_navigate(cx);
             crate::ui::slot::clear_slot(cx);
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, p);
             self.forward.push((cur_r, cur_p));
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
-                toggle_fullscreen(window, cx);
+                exit_fullscreen(window, cx);
             }
             // If we return to a watch page for a different video than is playing, rebuild it
             if let Route::Watch { id, .. } = &self.route {
@@ -1965,12 +1990,23 @@ impl AppView {
 
     pub fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((r, p)) = self.forward.pop() {
+            self.nav_serial += 1;
+            cx.set_global(OpenMenu(None));
+            crate::player::preview::stop(cx);
+            self.drawer_open = false;
+            crate::ui::image_cache::on_navigate(cx);
             crate::ui::slot::clear_slot(cx);
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, p);
             self.history.push((cur_r, cur_p));
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
-                toggle_fullscreen(window, cx);
+                exit_fullscreen(window, cx);
+            }
+            if let Route::Watch { id, .. } = &self.route {
+                let playing = player(cx).read(cx).video.as_ref().map(|v| v.id.clone());
+                if playing.as_deref() != Some(id.as_str()) {
+                    self.page = build_page(&self.route.clone(), window, cx);
+                }
             }
             window.set_window_title(&format!("{} - Aspectus", self.route.title()));
             cx.notify();
@@ -2026,28 +2062,25 @@ impl AppView {
         self.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
         window.focus(&self.focus, cx);
         // Direct links
-        if let Some(r) = innertube::parse_youtube_url(&q) {
-            let route = match r {
-                innertube::ResolvedUrl::Video(id) => {
-                    let t = q.split(['?', '&']).find_map(|kv| kv.strip_prefix("t=")).and_then(|t| t.trim_end_matches('s').parse::<f64>().ok());
-                    let list = q.split(['?', '&']).find_map(|kv| kv.strip_prefix("list=")).map(str::to_string);
-                    Route::Watch { id, playlist: list, start: t }
-                }
-                innertube::ResolvedUrl::Channel(id) => Route::Channel(id),
-                innertube::ResolvedUrl::Playlist(id) => Route::Playlist(id),
-            };
+        if let Some(route) = route_from_link(&q) {
             self.go(route, window, cx);
             return;
         }
         if q.contains("youtube.com/") || q.starts_with('@') {
             let url = if q.starts_with('@') { format!("https://www.youtube.com/{q}") } else { q.clone() };
+            let serial = self.nav_serial;
             cx.spawn_in(window, async move |this, cx| {
                 let r = blocking(move || innertube::resolve_url(&url)).await;
-                let _ = this.update_in(cx, |a, window, cx| match r {
-                    Ok(innertube::ResolvedUrl::Channel(id)) => a.go(Route::Channel(id), window, cx),
-                    Ok(innertube::ResolvedUrl::Playlist(id)) => a.go(Route::Playlist(id), window, cx),
-                    Ok(innertube::ResolvedUrl::Video(id)) => a.go(Route::Watch { id, playlist: None, start: None }, window, cx),
-                    Err(e) => toast(cx, tf!("Could not open link: {0}", crate::ui::friendly_error(&e.to_string()))),
+                let _ = this.update_in(cx, |a, window, cx| {
+                    if a.nav_serial != serial {
+                        return;
+                    }
+                    match r {
+                        Ok(innertube::ResolvedUrl::Channel(id)) => a.go(Route::Channel(id), window, cx),
+                        Ok(innertube::ResolvedUrl::Playlist(id)) => a.go(Route::Playlist(id), window, cx),
+                        Ok(innertube::ResolvedUrl::Video(id)) => a.go(Route::Watch { id, playlist: None, start: None }, window, cx),
+                        Err(e) => toast(cx, tf!("Could not open link: {0}", crate::ui::friendly_error(&e.to_string()))),
+                    }
                 });
             })
             .detach();
@@ -2180,8 +2213,8 @@ impl AppView {
             let (line, color, running) = match &j.status {
                 JobStatus::Queued => (t("Waiting…").to_string(), p.text2, true),
                 JobStatus::Running => (format!("{:.0}%{}", j.progress * 100.0, j.detail.split("at").nth(1).map(|s| format!(", {}", s.trim())).unwrap_or_default()), p.text2, true),
-                JobStatus::Done(path) => (
-                    std::fs::metadata(path).map(|m| tf!("{0} MB, {1}", format_args!("{:.1}", m.len() as f64 / 1e6), j.format)).unwrap_or_else(|_| t("File missing").into()),
+                JobStatus::Done(_) => (
+                    if j.detail.is_empty() { t("Done").into() } else { format!("{}, {}", j.detail, j.format) },
                     p.text2,
                     false,
                 ),
@@ -2821,6 +2854,7 @@ impl AppView {
         }
         self.yt_playlists = None;
         self.favorite_membership = None;
+        self.yt_saved.clear();
         self.yt_playlist_session = session.clone();
         let Some(session) = session else { return };
         cx.spawn(async move |this, cx| {
@@ -3599,6 +3633,7 @@ impl AppView {
                                             this.yt_saved.insert(key.clone(), (saved, true));
                                             cx.notify();
                                             let (pid, name, vid) = (pid.clone(), name.clone(), vid.clone());
+                                            let session = auth::session_identity();
                                             cx.spawn(async move |this, cx| {
                                                 let res = blocking(move || {
                                                     if save {
@@ -3609,6 +3644,9 @@ impl AppView {
                                                 })
                                                 .await;
                                                 let _ = this.update(cx, |this, cx| {
+                                                    if session.as_ref().is_some_and(|s| !auth::is_current_session(s)) {
+                                                        return;
+                                                    }
                                                     match res {
                                                         Ok(()) => {
                                                             this.yt_saved.insert(key, (save, false));
@@ -3846,11 +3884,18 @@ impl Render for AppView {
         if let Some(id) = self.pending_watch_sync.take() {
             if let Route::Watch { id: cur, playlist, .. } = &self.route {
                 if *cur != id {
+                    self.nav_serial += 1;
+                    crate::ui::image_cache::on_navigate(cx);
                     let r = Route::Watch { id, playlist: playlist.clone(), start: None };
                     let page = build_page(&r, window, cx);
                     let old = std::mem::replace(&mut self.route, r);
                     let old_page = std::mem::replace(&mut self.page, page);
                     self.history.push((old, old_page));
+                    if self.history.len() > 40 {
+                        self.history.remove(0);
+                    }
+                    self.forward.clear();
+                    window.set_window_title(&format!("{} - Aspectus", self.route.title()));
                 }
             }
         }
@@ -4192,6 +4237,13 @@ pub fn refresh_all_pages(cx: &mut App) {
         [a.page.entity_id(), a.mini_view.entity_id()].into_iter()
             .chain(a.history.iter().map(|(_, v)| v.entity_id()))
             .chain(a.forward.iter().map(|(_, v)| v.entity_id()))
+            .chain(a.tabs.iter().flat_map(|t| {
+                t.page
+                    .iter()
+                    .map(|v| v.entity_id())
+                    .chain(t.history.iter().map(|(_, v)| v.entity_id()))
+                    .chain(t.forward.iter().map(|(_, v)| v.entity_id()))
+            }))
             .collect()
     };
     for id in ids {

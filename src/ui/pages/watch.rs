@@ -61,6 +61,8 @@ pub struct WatchPage {
     /// How many timed comments were last shown (repaint only when it changes)
     timed_shown: usize,
     replies: HashMap<String, Load<(Vec<Comment>, Option<String>)>>,
+    loading_replies: HashSet<String>,
+    prefetch_task: Option<Task<()>>,
     related_more_loading: bool,
     scroll: ScrollHandle,
     local_playlist: Option<(i64, String, Vec<VideoItem>)>,
@@ -77,22 +79,38 @@ pub struct WatchPage {
     _music: Subscription,
 }
 
-/// The chapters panel beside the player is open (toggled from the player's
-/// chapter title or the description; closed again for each new video).
-static CHAPTERS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The chapters panel beside the player is open, tracked per player entity so
+/// independent tabs don't stomp on each other.
+#[derive(Default)]
+struct ChaptersOpen(HashSet<EntityId>);
+impl Global for ChaptersOpen {}
 
 pub fn toggle_chapters(cx: &mut App) {
-    CHAPTERS_OPEN.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+    let pid = player(cx).entity_id();
+    let set = &mut cx.default_global::<ChaptersOpen>().0;
+    if !set.remove(&pid) {
+        set.insert(pid);
+    }
     cx.refresh_windows();
 }
 
-fn chapters_open() -> bool {
-    CHAPTERS_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+fn set_chapters_open(pl: &Entity<Player>, open: bool, cx: &mut App) {
+    let pid = pl.entity_id();
+    let set = &mut cx.default_global::<ChaptersOpen>().0;
+    if open {
+        set.insert(pid);
+    } else {
+        set.remove(&pid);
+    }
+}
+
+fn chapters_open(pl: &Entity<Player>, cx: &App) -> bool {
+    cx.try_global::<ChaptersOpen>().is_some_and(|s| s.0.contains(&pl.entity_id()))
 }
 
 /// Seeks to a chapter or timestamp and brings the player back into view.
-fn jump_to(t: f64, window: &mut Window, cx: &mut App) {
-    player(cx).update(cx, |p, cx| {
+fn jump_to(pl: &Entity<Player>, t: f64, window: &mut Window, cx: &mut App) {
+    pl.update(cx, |p, cx| {
         p.seek_to(t);
         p.set_paused(false, cx);
         cx.notify();
@@ -163,6 +181,8 @@ impl WatchPage {
             timed_ticker: None,
             timed_shown: 0,
             replies: HashMap::new(),
+            loading_replies: HashSet::new(),
+            prefetch_task: None,
             related_more_loading: false,
             scroll: ScrollHandle::new(),
             local_playlist,
@@ -175,7 +195,7 @@ impl WatchPage {
             _sub: sub,
             _music: cx.observe_global::<crate::ui::music::MusicMode>(|_, cx| cx.notify()),
         };
-        CHAPTERS_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        set_chapters_open(&s.player, false, cx);
         crate::ui::music::note_playlist(s.playlist_id.as_deref(), cx);
         if s.playlist_id.as_deref().is_some_and(|l| l.starts_with("RD")) {
             // a mix (from the Music page or a link): listening rather than watching
@@ -219,6 +239,15 @@ impl WatchPage {
         let mut token = if chat.top { top_tok } else { all_tok };
         cx.spawn(async move |this, cx| {
             loop {
+                let hidden = this.update(cx, |this, _| this.chat.as_ref().is_none_or(|c| c.hidden)).unwrap_or(true);
+                if hidden {
+                    cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
+                    let still = this.update(cx, |this, _| this.chat.as_ref().is_some_and(|c| c.generation == generation)).unwrap_or(false);
+                    if !still {
+                        break;
+                    }
+                    continue;
+                }
                 let t = token.clone();
                 let res = blocking(move || innertube::live_chat(&t)).await;
                 let mut wait = 5000;
@@ -492,10 +521,10 @@ impl WatchPage {
                         if let Some(n) = next.as_ref().filter(|_| s.autoplay_next && pl == player(cx)) {
                             // warm up the autoplay candidate so the next video starts instantly
                             let id = n.id.clone();
-                            std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_secs(8));
-                                crate::api::streams::prefetch(&id);
-                            });
+                            this.prefetch_task = Some(cx.spawn(async move |_, cx| {
+                                cx.background_executor().timer(std::time::Duration::from_secs(8)).await;
+                                let _ = blocking(move || crate::api::streams::prefetch(&id)).await;
+                            }));
                         }
                         pl.update(cx, |p, cx| {
                             if p.video.as_ref().is_some_and(|video| video.id == w.id) {
@@ -644,6 +673,10 @@ impl WatchPage {
     }
 
     fn load_replies(&mut self, comment_id: String, token: String, cx: &mut Context<Self>) {
+        if !self.loading_replies.insert(comment_id.clone()) {
+            return;
+        }
+        let gen_ = self.comments_generation;
         let append = matches!(self.replies.get(&comment_id), Some(Load::Ready(_)));
         if !append {
             self.replies.insert(comment_id.clone(), Load::Loading);
@@ -651,6 +684,10 @@ impl WatchPage {
         cx.spawn(async move |this, cx| {
             let res = blocking(move || innertube::account_comments(&token)).await;
             let _ = this.update(cx, |this, cx| {
+                this.loading_replies.remove(&comment_id);
+                if this.comments_generation != gen_ || !this.replies.contains_key(&comment_id) {
+                    return;
+                }
                 match res {
                     Ok(p) => {
                         if let Some(Load::Ready((list, cont))) = this.replies.get_mut(&comment_id) {
@@ -711,7 +748,7 @@ impl WatchPage {
             .unwrap_or_else(|| translate("Like").into());
         let dislikes = dislike_n.map(vote_count);
         let ratio = like_n.zip(dislike_n).filter(|(l, d)| l + d > 0).map(|(l, d)| l as f32 / (l + d) as f32);
-        let video_item = player(cx).read(cx).video.clone().unwrap_or_else(|| VideoItem { id: w.id.clone(), title: w.title.clone(), ..Default::default() });
+        let video_item = self.player.read(cx).video.clone().unwrap_or_else(|| VideoItem { id: w.id.clone(), title: w.title.clone(), ..Default::default() });
         let cid = w.channel.id.clone();
         let title = if s.dearrow_titles {
             services::branding_cached(&w.id).flatten().and_then(|b| b.title).unwrap_or(w.title.clone())
@@ -930,11 +967,14 @@ impl WatchPage {
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(p.hover))
                                         .child(translate("View all"))
-                                        .on_click(|_, window, cx| {
-                                            cx.stop_propagation();
-                                            CHAPTERS_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
-                                            scroll_page_key("home", false, window);
-                                            cx.refresh_windows();
+                                        .on_click({
+                                            let pl = self.player.clone();
+                                            move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                set_chapters_open(&pl, true, cx);
+                                                scroll_page_key("home", false, window);
+                                                cx.refresh_windows();
+                                            }
                                         }),
                                 ),
                         )
@@ -954,9 +994,12 @@ impl WatchPage {
                                 .when_some(c.thumbnail.clone(), |d, th| d.child(img(SharedString::from(th)).w(px(152.)).h(px(86.)).rounded(radius)))
                                 .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text).text_ellipsis().line_clamp(2).child(c.title.clone()))
                                 .child(div().text_xs().text_color(p.link).child(crate::api::json::format_duration(t as u64)))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    jump_to(t, window, cx)
+                                .on_click({
+                                    let pl = self.player.clone();
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        jump_to(&pl, t, window, cx)
+                                    }
                                 })
                         }))),
                 )
@@ -1315,7 +1358,7 @@ impl WatchPage {
         if timed {
             // like youtube.com: a comment shows up once the video reaches the moment
             // it's about, the latest one on top
-            let now = player(cx).read(cx).time;
+            let now = self.player.read(cx).time;
             let stamped = self.stamped();
             let total = stamped.len();
             let mut reached: Vec<(f64, Comment)> = stamped.into_iter().filter(|(t, _)| *t <= now + 0.5).collect();
@@ -1358,12 +1401,15 @@ impl WatchPage {
                                 .text_color(p.link)
                                 .cursor_pointer()
                                 .child(crate::api::json::format_duration(*t as u64))
-                                .on_click(move |_, _, cx| {
-                                    player(cx).update(cx, |p, cx| {
-                                        p.seek_to(t2);
-                                        p.set_paused(false, cx);
-                                        cx.notify();
-                                    })
+                                .on_click({
+                                    let pl = self.player.clone();
+                                    move |_, _, cx| {
+                                        pl.update(cx, |p, cx| {
+                                            p.seek_to(t2);
+                                            p.set_paused(false, cx);
+                                            cx.notify();
+                                        })
+                                    }
                                 }),
                         )
                         .child(div().flex_1().min_w_0().child(self.render_comment(c, false, cx))),
@@ -1384,10 +1430,10 @@ impl WatchPage {
     /// each a click away.
     fn render_chapters_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (chapters, now) = {
-            let r = player(cx).read(cx);
+            let r = self.player.read(cx);
             (r.chapters.clone(), r.time)
         };
-        if !chapters_open() || chapters.len() < 2 || store::settings_snapshot().hide_chapters {
+        if !chapters_open(&self.player, cx) || chapters.len() < 2 || store::settings_snapshot().hide_chapters {
             self.chapters_ticker = None;
             return None;
         }
@@ -1397,7 +1443,7 @@ impl WatchPage {
             self.chapters_ticker = Some(cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                 let alive = this.update(cx, |this, cx| {
-                    let r = player(cx).read(cx);
+                    let r = this.player.read(cx);
                     let cur = r.chapters.iter().rposition(|c| c.start <= r.time + 0.01);
                     if cur != this.chapters_shown {
                         cx.notify();
@@ -1453,7 +1499,10 @@ impl WatchPage {
                                     .child(crate::api::json::format_duration(t as u64)),
                             ),
                     )
-                    .on_click(move |_, window, cx| jump_to(t, window, cx)),
+                    .on_click({
+                        let pl = self.player.clone();
+                        move |_, window, cx| jump_to(&pl, t, window, cx)
+                    }),
             );
         }
         Some(
@@ -1481,9 +1530,12 @@ impl WatchPage {
                                 .child(div().text_base().font_weight(FontWeight::BOLD).text_color(p.text).child(translate("Chapters")))
                                 .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", current.map(|c| c + 1).unwrap_or(0), chapters.len()))),
                         )
-                        .child(icon_button("chp-close", "x", cx).on_click(|_, _, cx| {
-                            CHAPTERS_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
-                            cx.refresh_windows();
+                        .child(icon_button("chp-close", "x", cx).on_click({
+                            let pl = self.player.clone();
+                            move |_, _, cx| {
+                                set_chapters_open(&pl, false, cx);
+                                cx.refresh_windows();
+                            }
                         })),
                 )
                 .child(nested_scroll("chapters-wrap", list))
@@ -1493,7 +1545,7 @@ impl WatchPage {
 
     fn render_queue_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = pal(cx);
-        let pl = player(cx);
+        let pl = self.player.clone();
         let (queue, pos) = {
             let r = pl.read(cx);
             (r.queue.clone(), r.queue_pos)
@@ -1945,7 +1997,7 @@ impl Render for WatchPage {
             .children(related);
         // ambient mode: a soft glow in the picture's colours around the player
         let glow = (!theater && settings.ambient_mode)
-            .then(|| crate::player::controller::player(cx).read(cx).ambient)
+            .then(|| self.player.read(cx).ambient)
             .flatten()
             .map(|c| {
                 let mut h: Hsla = c.into();

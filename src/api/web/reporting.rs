@@ -320,11 +320,12 @@ fn worker(rx: mpsc::Receiver<Event>) {
                 let Some(playback) = active.as_mut().filter(|p| p.start.serial == serial) else {
                     continue;
                 };
-                if playback.watch.is_none()
-                    && playback.last_start_attempt.elapsed() >= Duration::from_secs(10)
-                {
-                    playback.watch = begin(&playback.start);
-                    playback.last_start_attempt = Instant::now();
+                if playback.watch.is_none() {
+                    playback.start.position = position;
+                    if playback.last_start_attempt.elapsed() >= Duration::from_secs(10) {
+                        playback.watch = begin(&playback.start);
+                        playback.last_start_attempt = Instant::now();
+                    }
                 }
                 if let Some(watch) = &mut playback.watch {
                     if force || watch.due() || playing != watch.playing {
@@ -504,12 +505,17 @@ mod live_tests {
 
 /// `https://youtube.com/...` or `https://<anything>.youtube.com/...`, nothing else.
 fn is_youtube_https(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // no user info or port tricks ("youtube.com@evil.example")
-    !host.contains(['@', ':']) && (host == "youtube.com" || host.ends_with(".youtube.com"))
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "youtube.com" || host.ends_with(".youtube.com")
 }
 
 #[cfg(test)]
@@ -530,5 +536,7 @@ mod host_tests {
             "https://www.youtube.com@evil.example/api"
         ));
         assert!(!is_youtube_https("https://evilyoutube.com/api"));
+        assert!(!is_youtube_https("https://evil.com\\.youtube.com/api"));
+        assert!(!is_youtube_https("https://www.youtube.com:8443/api"));
     }
 }

@@ -74,7 +74,7 @@ impl Node {
     unsafe fn entries(&self, format: c_int) -> Option<(&NodeList, &[Node])> {
         if self.format != format { return None }
         let list = unsafe { self.value.list.as_ref()? };
-        let values = if list.num <= 0 { &[] } else {
+        let values = if list.num <= 0 || list.values.is_null() { &[] } else {
             unsafe { std::slice::from_raw_parts(list.values, list.num as usize) }
         };
         Some((list, values))
@@ -82,8 +82,15 @@ impl Node {
 
     unsafe fn field(&self, key: &[u8]) -> Option<&Node> {
         let (list, values) = unsafe { self.entries(MPV_FORMAT_NODE_MAP)? };
+        if list.keys.is_null() {
+            return None;
+        }
         values.iter().enumerate().find_map(|(i, value)| {
-            let name = unsafe { CStr::from_ptr(*list.keys.add(i)) };
+            let key_ptr = unsafe { *list.keys.add(i) };
+            if key_ptr.is_null() {
+                return None;
+            }
+            let name = unsafe { CStr::from_ptr(key_ptr) };
             (name.to_bytes() == key).then_some(value)
         })
     }
@@ -224,7 +231,7 @@ fn lib() -> Result<&'static (Library, Fns)> {
         if let Some(d) = &exe_dir {
             candidates.extend(LIBRARY_NAMES.iter().map(|name| d.join(name)));
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, debug_assertions))]
         candidates.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/mpv/libmpv-2.dll")));
         #[cfg(windows)]
         {
@@ -411,7 +418,14 @@ unsafe fn preload_vulkan_loader() {
         return;
     }
     let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) else { return };
-    for p in [dir.join("vulkan").join("vulkan-1.dll"), std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/vulkan/vulkan-1.dll"))] {
+    #[cfg(debug_assertions)]
+    let candidates = [
+        dir.join("vulkan").join("vulkan-1.dll"),
+        std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/vulkan/vulkan-1.dll")),
+    ];
+    #[cfg(not(debug_assertions))]
+    let candidates = [dir.join("vulkan").join("vulkan-1.dll")];
+    for p in candidates {
         if p.is_file() {
             if let Ok(l) = unsafe { Library::new(&p) } {
                 // stays loaded for the life of the process
@@ -503,6 +517,7 @@ struct RenderShared {
     cv: Condvar,
     target: Mutex<(u32, u32)>,
     frame: Mutex<Option<VideoFrame>>,
+    spare: Mutex<Option<Vec<u8>>>,
     presented_frames: AtomicU64,
     stop: AtomicBool,
     force: AtomicBool,
@@ -512,6 +527,57 @@ pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// RAII guard for `mpv_handle` during `Mpv::new` setup before `Mpv` takes ownership.
+struct HandleGuard(*mut mpv_handle);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            if let Ok((_, f)) = lib() {
+                unsafe { (f.terminate_destroy)(self.0) };
+            }
+        }
+    }
+}
+
+/// RAII guard for `mpv_render_context` during `Mpv::new` setup before `t2` takes ownership.
+struct RenderCtxGuard(*mut mpv_render_context);
+impl Drop for RenderCtxGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            if let Ok((_, f)) = lib() {
+                unsafe {
+                    (f.rc_set_update_callback)(self.0, None, std::ptr::null_mut());
+                    (f.rc_free)(self.0);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard for the event thread if `Mpv::new` fails after spawning `t1`.
+struct EventThreadGuard {
+    h: *mut mpv_handle,
+    stop: Arc<RenderShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for EventThreadGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            self.stop.stop.store(true, Ordering::Relaxed);
+            if let Ok((_, f)) = lib() {
+                if let Ok(q) = CString::new("quit") {
+                    let mut ptrs = [q.as_ptr(), std::ptr::null()];
+                    unsafe {
+                        let _ = (f.command)(self.h, ptrs.as_mut_ptr());
+                        (f.wakeup)(self.h);
+                    }
+                }
+            }
+            let _ = t.join();
+        }
+    }
 }
 
 unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
@@ -527,28 +593,30 @@ impl Mpv {
         let (_, f) = lib()?;
         let events = Arc::new(events);
         unsafe {
-            let h = (f.create)();
-            if h.is_null() {
+            let h_raw = (f.create)();
+            if h_raw.is_null() {
                 return Err(anyhow!("mpv_create failed"));
             }
+            let mut h_guard = HandleGuard(h_raw);
             for (k, v) in options {
                 let k = CString::new(*k)?;
                 let v = CString::new(*v)?;
-                (f.set_option_string)(h, k.as_ptr(), v.as_ptr());
+                (f.set_option_string)(h_guard.0, k.as_ptr(), v.as_ptr());
             }
-            let rc = (f.initialize)(h);
+            let rc = (f.initialize)(h_guard.0);
             if rc < 0 {
                 return Err(anyhow!("mpv_initialize failed: {}", err_str(rc)));
             }
             for (i, (name, fmt)) in OBSERVED.iter().enumerate() {
                 let n = CString::new(*name)?;
-                (f.observe_property)(h, i as u64, n.as_ptr(), *fmt);
+                (f.observe_property)(h_guard.0, i as u64, n.as_ptr(), *fmt);
             }
             let render = Arc::new(RenderShared {
                 wake: Mutex::new(false),
                 cv: Condvar::new(),
                 target: Mutex::new((640, 360)),
                 frame: Mutex::new(None),
+                spare: Mutex::new(None),
                 presented_frames: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
@@ -560,24 +628,27 @@ impl Mpv {
                 mpv_render_param { kind: 0, data: std::ptr::null_mut() },
             ];
             let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
-            let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
+            let rc = (f.rc_create)(&mut rctx, h_guard.0, params.as_mut_ptr());
             if rc < 0 {
-                (f.terminate_destroy)(h);
                 return Err(anyhow!("render context: {}", err_str(rc)));
             }
-            (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
+            let mut rc_guard = RenderCtxGuard(rctx);
+            (f.rc_set_update_callback)(rc_guard.0, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
 
-            let handle = Arc::new(Handle(h));
-            let mpv = Arc::new(Mpv { h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()) });
+            let handle = Arc::new(Handle(h_guard.0));
 
             // event thread
             let ev_handle = handle.clone();
             let ev_cb = events.clone();
+            let ev_render = render.clone();
             let t1 = std::thread::Builder::new().name("mpv-events".into()).spawn(move || {
                 let (_, f) = lib().unwrap();
                 #[cfg(windows)]
                 let (mut playing, mut has_video) = (false, false);
                 loop {
+                    if ev_render.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let e = (f.wait_event)(ev_handle.0, -1.0);
                     if e.is_null() {
                         continue;
@@ -592,6 +663,9 @@ impl Mpv {
                         EV_FILE_LOADED => ev_cb(MpvEvent::FileLoaded),
                         EV_PLAYBACK_RESTART => ev_cb(MpvEvent::PlaybackRestart),
                         EV_END_FILE => {
+                            if e.data.is_null() {
+                                continue;
+                            }
                             let d = &*(e.data as *const mpv_event_end_file);
                             // reason: 0 eof, 2 stop, 3 quit, 4 error, 5 redirect
                             ev_cb(MpvEvent::EndFile {
@@ -600,6 +674,9 @@ impl Mpv {
                             });
                         }
                         EV_PROPERTY_CHANGE => {
+                            if e.data.is_null() {
+                                continue;
+                            }
                             let p = &*(e.data as *const mpv_event_property);
                             let idx = e.reply_userdata as usize;
                             if idx < OBSERVED.len() {
@@ -642,10 +719,12 @@ impl Mpv {
                 set_playback_awake(false, false);
             })?;
 
+            let mut ev_guard = EventThreadGuard { h: h_guard.0, stop: render.clone(), thread: Some(t1) };
+
             // render thread
             let r = render.clone();
             let frame_cb = events.clone();
-            let rc_ptr = RenderCtx(rctx);
+            let rc_ptr = RenderCtx(rc_guard.0);
             let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
                 let rc_ptr = rc_ptr;
                 let (_, f) = lib().unwrap();
@@ -672,11 +751,15 @@ impl Mpv {
                     let h = th.max(16);
                     let stride = w as usize * 4;
                     let bytes = stride * h as usize;
-                    let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
+                    let mut data = r.frame.lock().take().map(|f| f.data)
+                        .or_else(|| r.spare.lock().take())
+                        .filter(|d| d.capacity() >= bytes)
+                        .unwrap_or_default();
                     if (w, h) != last_size || data.len() != bytes {
                         last_size = (w, h);
-                        data.clear();
-                        data.resize(bytes, 0);
+                        if data.len() != bytes {
+                            data.resize(bytes, 0);
+                        }
                     }
                     let mut size = [w as c_int, h as c_int];
                     let mut stride_v: usize = stride;
@@ -714,9 +797,14 @@ impl Mpv {
                     *r.frame.lock() = Some(VideoFrame { width: w, height: h, data, picture_serial });
                     frame_cb(MpvEvent::Frame);
                 }
+                (f.rc_set_update_callback)(rc_ptr.0, None, std::ptr::null_mut());
                 (f.rc_free)(rc_ptr.0);
             })?;
-            mpv.threads.lock().extend([t1, t2]);
+            // Both threads spawned successfully: transfer ownership from setup guards to Mpv.
+            rc_guard.0 = std::ptr::null_mut();
+            h_guard.0 = std::ptr::null_mut();
+            let t1 = ev_guard.thread.take().unwrap();
+            let mpv = Arc::new(Mpv { h: handle, render, threads: Mutex::new(vec![t1, t2]) });
             Ok(mpv)
         }
     }
@@ -748,9 +836,13 @@ impl Mpv {
         self.render.frame.lock().take()
     }
 
+    pub fn recycle_frame(&self, frame: VideoFrame) {
+        *self.render.spare.lock() = Some(frame.data);
+    }
+
     pub fn command(&self, args: &[&str]) -> Result<()> {
         let (_, f) = lib()?;
-        let cs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap_or_default()).collect();
+        let cs: Vec<CString> = args.iter().map(|a| to_cstring(a)).collect();
         let mut ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         let rc = unsafe { (f.command_async)(self.h.0, 0, ptrs.as_mut_ptr()) };
@@ -759,7 +851,7 @@ impl Mpv {
 
     pub fn command_sync(&self, args: &[&str]) -> Result<()> {
         let (_, f) = lib()?;
-        let cs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap_or_default()).collect();
+        let cs: Vec<CString> = args.iter().map(|a| to_cstring(a)).collect();
         let mut ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         let rc = unsafe { (f.command)(self.h.0, ptrs.as_mut_ptr()) };
@@ -770,8 +862,8 @@ impl Mpv {
     // dispatch lock while the core thread is opening or tearing down a stream
     pub fn set(&self, name: &str, value: &str) {
         if let Ok((_, f)) = lib() {
-            let n = CString::new(name).unwrap_or_default();
-            let v = CString::new(value).unwrap_or_default();
+            let n = to_cstring(name);
+            let v = to_cstring(value);
             let mut p: *const c_char = v.as_ptr();
             unsafe {
                 (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_STRING, &mut p as *mut *const c_char as *mut c_void);
@@ -781,7 +873,7 @@ impl Mpv {
 
     pub fn set_f64(&self, name: &str, mut value: f64) {
         if let Ok((_, f)) = lib() {
-            let n = CString::new(name).unwrap_or_default();
+            let n = to_cstring(name);
             unsafe {
                 (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void);
             }
@@ -790,7 +882,7 @@ impl Mpv {
 
     pub fn set_flag(&self, name: &str, value: bool) {
         if let Ok((_, f)) = lib() {
-            let n = CString::new(name).unwrap_or_default();
+            let n = to_cstring(name);
             let mut v: c_int = value as c_int;
             unsafe {
                 (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_FLAG, &mut v as *mut c_int as *mut c_void);
@@ -843,8 +935,11 @@ impl Drop for Mpv {
         for t in it {
             let _ = t.join();
         }
-        // 2) ask the core to quit; the event thread exits on SHUTDOWN
+        // 2) ask the core to quit; the event thread exits on SHUTDOWN (or stop + wakeup)
         let _ = self.command_sync(&["quit"]);
+        if let Ok((_, f)) = lib() {
+            unsafe { (f.wakeup)(self.h.0) };
+        }
         if let Some(t) = ev {
             let _ = t.join();
         }
@@ -855,6 +950,13 @@ impl Drop for Mpv {
             }
         }
     }
+}
+
+fn to_cstring(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| {
+        let cleaned: Vec<u8> = s.bytes().filter(|&b| b != 0).collect();
+        CString::new(cleaned).unwrap_or_default()
+    })
 }
 
 fn err_str(rc: c_int) -> String {

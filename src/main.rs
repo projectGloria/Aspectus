@@ -95,8 +95,18 @@ fn main() {
     // the local stream proxy must never be reached through the user's proxy
     // SAFETY: set before any other thread starts
     unsafe {
-        std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
+        let append_loopback = |var: &str| {
+            let cur = std::env::var(var).unwrap_or_default();
+            let mut entries: Vec<&str> = cur.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            for host in ["127.0.0.1", "localhost", "::1"] {
+                if !entries.iter().any(|e| e.eq_ignore_ascii_case(host)) {
+                    entries.push(host);
+                }
+            }
+            std::env::set_var(var, entries.join(","));
+        };
+        append_loopback("no_proxy");
+        append_loopback("NO_PROXY");
     }
     perf::init();
     // one running app: a second launch (e.g. a clicked aspectus: link) hands over and

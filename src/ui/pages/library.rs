@@ -20,6 +20,8 @@ pub struct HistoryPage {
     filter: Entity<InputState>,
     scroll: ScrollHandle,
     limit: usize,
+    last_count: usize,
+    cached_device: Option<(u64, String, usize, Vec<store::HistoryEntry>)>,
     tab: HistTab,
     account: Option<Account>,
     snapshot: Option<Snapshot>,
@@ -41,6 +43,8 @@ impl HistoryPage {
             filter,
             scroll: ScrollHandle::new(),
             limit: 100,
+            last_count: 0,
+            cached_device: None,
             tab,
             account,
             snapshot: None,
@@ -275,7 +279,7 @@ impl Render for HistoryPage {
         let q = self.filter.read(cx).value().to_string();
         if near_bottom(&self.scroll, 800.0) {
             match self.tab {
-                HistTab::Device => self.limit += 100,
+                HistTab::Device if self.last_count == self.limit && self.limit < 2000 => self.limit += 100,
                 HistTab::Account if !self.yt_loading_more && self.yt_cont.is_some() => {
                     self.yt_loading_more = true;
                     cx.defer_in_entity(|t, cx| t.load_more_yt(cx));
@@ -300,7 +304,18 @@ impl Render for HistoryPage {
                 cx.notify();
             })));
         }
-        let entries = if self.tab == HistTab::Device { store::history_list(&q, self.limit) } else { Vec::new() };
+        let entries = if self.tab == HistTab::Device {
+            let gen_ = store::generation();
+            let hit = self.cached_device.as_ref().is_some_and(|(g, cq, cl, _)| *g == gen_ && cq == &q && *cl == self.limit);
+            if !hit {
+                let list = store::history_list(&q, self.limit);
+                self.last_count = list.len();
+                self.cached_device = Some((gen_, q.clone(), self.limit, list));
+            }
+            self.cached_device.as_ref().map(|(_, _, _, l)| l.clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut list = div().flex().flex_col().gap_4().flex_1().min_w_0();
         let mut cur_day = String::new();
         for h in &entries {
@@ -381,31 +396,46 @@ pub struct LibraryPage {
     scroll: ScrollHandle,
     /// the signed-in account's YouTube playlists
     yt: Option<Load<Vec<crate::api::types::PlaylistItem>>>,
+    was_signed_in: bool,
 }
 
 impl LibraryPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut s = Self { scroll: ScrollHandle::new(), yt: None };
-        if crate::api::auth::signed_in() {
-            s.yt = Some(Load::Loading);
-            cx.spawn(async move |this, cx| {
-                let res = blocking(crate::api::auth::my_playlists).await;
-                let _ = this.update(cx, |t, cx| {
-                    t.yt = Some(match res {
-                        Ok(l) => Load::Ready(l),
-                        Err(e) => Load::Error(e.to_string()),
-                    });
-                    cx.notify();
-                });
-            })
-            .detach();
+        let signed_in = crate::api::auth::signed_in();
+        let mut s = Self { scroll: ScrollHandle::new(), yt: None, was_signed_in: signed_in };
+        if signed_in {
+            s.fetch_yt(cx);
         }
         s
+    }
+
+    fn fetch_yt(&mut self, cx: &mut Context<Self>) {
+        self.yt = Some(Load::Loading);
+        cx.spawn(async move |this, cx| {
+            let res = blocking(crate::api::auth::my_playlists).await;
+            let _ = this.update(cx, |t, cx| {
+                t.yt = Some(match res {
+                    Ok(l) => Load::Ready(l),
+                    Err(e) => Load::Error(e.to_string()),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
 impl Render for LibraryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let signed_in = crate::api::auth::signed_in();
+        if signed_in != self.was_signed_in {
+            self.was_signed_in = signed_in;
+            if signed_in {
+                self.fetch_yt(cx);
+            } else {
+                self.yt = None;
+            }
+        }
         let p = pal(cx);
         let width = content_width(cx);
         let (_, w) = grid_columns(width, 260.0, window.rem_size());

@@ -653,7 +653,13 @@ pub fn shorts_feed(token: Option<&str>, seed: Option<&str>) -> Result<(Vec<Video
         None if seed.is_some() && !personal => {
             use base64::Engine;
             let id = seed.unwrap_or_default();
-            let mut pb = vec![0x0a, id.len() as u8];
+            let mut pb = vec![0x0a];
+            let mut len = id.len();
+            while len >= 0x80 {
+                pb.push(((len & 0x7f) as u8) | 0x80);
+                len >>= 7;
+            }
+            pb.push(len as u8);
             pb.extend(id.as_bytes());
             base64::engine::general_purpose::URL_SAFE.encode(&pb)
         }
@@ -687,6 +693,8 @@ pub fn shorts_feed(token: Option<&str>, seed: Option<&str>) -> Result<(Vec<Video
 
 pub fn suggestions(query: &str) -> Result<Vec<String>> {
     let (hl, gl) = region();
+    let hl = http::urlencode(&hl);
+    let gl = http::urlencode(&gl);
     let q = http::urlencode(query);
     // the endpoint youtube.com itself uses; answers with JSONP
     let yt = http::get_text(&format!(
@@ -1030,8 +1038,7 @@ pub const MAX_PLAYLIST_PAGES: usize = 100;
 
 /// Fetches one continuation page of a playlist and extracts its videos.
 pub fn playlist_continue(token: &str, authed: bool) -> Result<(Vec<VideoItem>, Option<String>)> {
-    let fetch = || if authed { super::auth::browse_continue(token) } else { browse_continue(token) };
-    let page = fetch().or_else(|_| fetch())?;
+    let page = if authed { super::auth::browse_continue(token) } else { browse_continue(token) }?;
     let videos = page
         .items
         .into_iter()
@@ -1303,7 +1310,7 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             }
         }
         // macro markers may include "key moments" duplicates; keep unique sorted
-        chapters.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+        chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
         chapters.dedup_by(|a, b| a.start == b.start);
     }
     if chapters.is_empty() {

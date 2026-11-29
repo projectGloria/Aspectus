@@ -90,7 +90,9 @@ async fn fetch_in_background(url: String) -> anyhow::Result<Arc<RenderImage>> {
                 let job = receiver.lock().unwrap().recv();
                 let Ok((url, result)) = job else { break };
                 if !result.is_canceled() {
-                    let _ = result.send(fetch_decode(&url));
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch_decode(&url)))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("image decode panicked")));
+                    let _ = result.send(res);
                 }
             });
         }
@@ -188,6 +190,7 @@ struct Entry {
     /// render counter when it was last drawn (orders entries of the same generation)
     used_tick: u64,
     bytes: usize,
+    failed_at: Option<std::time::Instant>,
 }
 
 pub struct LruImageCache {
@@ -246,7 +249,19 @@ impl ImageCache for LruImageCache {
         self.tick += 1;
         let (g, t) = (self.gen_, self.tick);
         let k = key(resource);
-        let e = self.items.entry(k).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
+        let expired_err = self.items.get(&k).is_some_and(|e| {
+            e.failed_at.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(30))
+        });
+        if expired_err {
+            self.items.remove(&k);
+        }
+        let e = self.items.entry(k).or_insert_with(|| Entry {
+            item: Slot::new(resource, cx),
+            used_gen: g,
+            used_tick: t,
+            bytes: 0,
+            failed_at: None,
+        });
         e.used_gen = g;
         e.used_tick = t;
         let r = e.item.use_image(window);
@@ -257,6 +272,9 @@ impl ImageCache for LruImageCache {
                 added_bytes = true;
             }
         }
+        if e.failed_at.is_none() && matches!(&r, Some(Err(_))) {
+            e.failed_at = Some(std::time::Instant::now());
+        }
         if added_bytes && self.total() > BUDGET_BYTES * 3 / 2 {
             self.evict_to(BUDGET_BYTES, Some(k), cx);
         }
@@ -265,8 +283,18 @@ impl ImageCache for LruImageCache {
 }
 
 impl LruImageCache {
+    fn entry_bytes(e: &Entry) -> usize {
+        if e.bytes > 0 {
+            e.bytes
+        } else if let Some(Ok(img)) = e.item.get() {
+            size_of(&img)
+        } else {
+            0
+        }
+    }
+
     fn total(&self) -> usize {
-        self.items.values().map(|e| e.bytes).sum()
+        self.items.values().map(Self::entry_bytes).sum()
     }
 
     fn evict_to(&mut self, target: usize, keep: Option<u64>, cx: &mut App) -> bool {
@@ -287,7 +315,7 @@ impl LruImageCache {
                 break;
             }
             if let Some(e) = self.items.remove(&k) {
-                total = total.saturating_sub(e.bytes);
+                total = total.saturating_sub(Self::entry_bytes(&e));
                 if let Some(Ok(img)) = e.item.get() {
                     cx.drop_image(img, None);
                 }
@@ -312,7 +340,7 @@ impl LruImageCache {
                 break;
             }
             if let Some(e) = self.items.remove(&k) {
-                total = total.saturating_sub(e.bytes);
+                total = total.saturating_sub(Self::entry_bytes(&e));
                 if let Some(Ok(img)) = e.item.get() {
                     cx.drop_image(img, None);
                 }

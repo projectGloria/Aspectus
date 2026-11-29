@@ -54,6 +54,8 @@ pub struct SettingsPage {
     /// SponsorBlock contribution stats for the private ID (None while loading)
     sb_stats: Option<Result<crate::api::services::SbUserInfo, String>>,
     sb_serial: u64,
+    detected_player: Option<(&'static str, String)>,
+    data_counts: std::cell::Cell<Option<(u64, usize, usize, usize)>>,
     _subs: Vec<Subscription>,
 }
 
@@ -63,16 +65,15 @@ impl SettingsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = store::settings_snapshot();
         let fields: Vec<(&'static str, String, &'static str, Setter)> = vec![
-            ("region", s.region.clone(), "US", |s, v| s.region = v.to_uppercase()),
-            ("language", s.language.clone(), "en", |s, v| s.language = v),
             ("sb_server", s.sponsorblock_server.clone(), "https://sponsor.ajay.app", |s, v| s.sponsorblock_server = v),
             ("ytdlp", s.ytdlp_path.clone(), "yt-dlp (from PATH)", |s, v| s.ytdlp_path = v),
             ("proxy", s.proxy.clone(), "e.g. socks5://127.0.0.1:9050 or http://host:port", |s, v| s.proxy = v),
             ("external", s.external_player.clone(), "Automatic", |s, v| s.external_player = v),
             ("download_dir", s.download_dir.clone(), "Download folder", |s, v| s.download_dir = v),
             ("download_name", s.download_name.clone(), "{title} [{id}]", |s, v| s.download_name = v),
-            ("captions_lang", s.captions_lang.clone(), "en", |s, v| s.captions_lang = v),
-            ("sb_min", format!("{}", s.sb_min_duration), "0", |s, v| s.sb_min_duration = v.parse().unwrap_or(0.0)),
+            ("sb_min", format!("{}", s.sb_min_duration), "0", |s, v| {
+                s.sb_min_duration = v.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0);
+            }),
             ("sb_user_id", s.sb_user_id.clone(), "Paste your private user ID", |s, v| s.sb_user_id = v),
         ];
         let mut inputs = Vec::new();
@@ -87,9 +88,18 @@ impl SettingsPage {
                 if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     let v = st.read(cx).value().trim().to_string();
                     let changed = key == "sb_user_id" && v != store::settings_snapshot().sb_user_id;
+                    let ytdlp_changed = key == "ytdlp" && v != store::settings_snapshot().ytdlp_path;
+                    let proxy_changed = key == "proxy" && v != store::settings_snapshot().proxy;
                     store::update_settings(|s| setter(s, v));
                     if changed {
                         this.load_sb_stats(cx);
+                    }
+                    if ytdlp_changed {
+                        crate::api::streams::reset_ytdlp_cache();
+                        this.check_tools(cx);
+                    }
+                    if proxy_changed {
+                        crate::api::streams::clear_cache();
                     }
                     if matches!(ev, InputEvent::PressEnter { .. }) {
                         toast(cx, t("Saved"));
@@ -132,6 +142,8 @@ impl SettingsPage {
             search,
             sb_stats: None,
             sb_serial: 0,
+            detected_player: crate::downloads::detect_player(),
+            data_counts: std::cell::Cell::new(None),
             _subs: subs,
         };
         page.load_sb_stats(cx);
@@ -801,7 +813,7 @@ impl SettingsPage {
             .child(row("Arrow key seek step", "", self.choice("step", &[(5.0f64, "5s"), (10.0, "10s"), (15.0, "15s"), (30.0, "30s")], s.seek_step, |s, v| s.seek_step = v, cx), cx))
             .child(row(
                 "External player",
-                &match crate::downloads::detect_player() {
+                &match &self.detected_player {
                     Some((name, _)) => tf!("Leave empty to use {0}, which is installed. Or enter the path to another player", name),
                     None => "Leave empty to use VLC or mpv when installed, or your default player. Or enter the path to another player".to_string(),
                 },
@@ -866,7 +878,18 @@ impl SettingsPage {
                 .collect();
             let items = opts.iter().map(|(v, l)| (t(l).to_string(), String::new(), *v == cur, (cat.to_string(), v.clone()))).collect();
             let label = opts.iter().find(|(v, _)| *v == cur).map(|(_, l)| t(l).to_string()).unwrap_or_default();
-            let id: &'static str = Box::leak(format!("sbcat-{cat}").into_boxed_str());
+            let id: &'static str = match *cat {
+                "sponsor" => "sbcat-sponsor",
+                "selfpromo" => "sbcat-selfpromo",
+                "interaction" => "sbcat-interaction",
+                "intro" => "sbcat-intro",
+                "outro" => "sbcat-outro",
+                "preview" => "sbcat-preview",
+                "music_offtopic" => "sbcat-music_offtopic",
+                "filler" => "sbcat-filler",
+                "poi_highlight" => "sbcat-poi_highlight",
+                _ => "sbcat-other",
+            };
             let ctl = self.select(id, label, 180., items, |s, (c, v): (String, String)| {
                 s.sb_actions.insert(c, v);
             }, cx);
@@ -1085,10 +1108,20 @@ impl SettingsPage {
                 store::search_history_clear();
                 toast(cx, t("Search history cleared"));
             }), cx))
-            .child(row("Clear watch history", "", pill("cwh", Some("trash-2"), "Clear", cx).on_click(|_, _, cx| {
-                store::history_clear();
-                cx.default_global::<crate::ui::cards::Watched>().0.clear();
-                toast(cx, t("Watch history cleared"));
+            .child(row("Clear watch history", "", pill("cwh", Some("trash-2"), "Clear", cx).on_click(|_, window, cx| {
+                crate::ui::app::confirm(
+                    t("Clear watch history"),
+                    t("Remove every watched video from this device?"),
+                    t("Clear"),
+                    window,
+                    cx,
+                    |_, cx| {
+                        store::history_clear();
+                        cx.default_global::<crate::ui::cards::Watched>().0.clear();
+                        crate::ui::app::refresh_all_pages(cx);
+                        toast(cx, t("Watch history cleared"));
+                    },
+                );
             }), cx))
     }
 
@@ -1208,9 +1241,11 @@ impl SettingsPage {
 
     fn data(&self, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
-        let n_subs = store::subscriptions().len();
-        let n_hist = store::progress_map().len();
-        let n_pl = store::playlists().len();
+        let gen_ = store::generation();
+        if self.data_counts.get().is_none_or(|(g, _, _, _)| g != gen_) {
+            self.data_counts.set(Some((gen_, store::subscriptions().len(), store::progress_map().len(), store::playlists().len())));
+        }
+        let (_, n_subs, n_hist, n_pl) = self.data_counts.get().unwrap_or((gen_, 0, 0, 0));
         div()
             .flex()
             .flex_col()

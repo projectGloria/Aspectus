@@ -44,6 +44,9 @@ pub struct ShortsPage {
     comments_more: bool,
     /// opened reply threads, by comment id
     replies: HashMap<String, Load<(Vec<Comment>, Option<String>)>>,
+    comments_generation: u64,
+    loading_replies: std::collections::HashSet<String>,
+    meta_loading: std::collections::HashSet<String>,
     /// where the comments panel was drawn: the wheel scrolls comments there, not Shorts
     comments_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     _sub: Subscription,
@@ -96,6 +99,9 @@ impl ShortsPage {
             comments_for: String::new(),
             comments_more: false,
             replies: HashMap::new(),
+            comments_generation: 0,
+            loading_replies: std::collections::HashSet::new(),
+            meta_loading: std::collections::HashSet::new(),
             comments_bounds: Default::default(),
             _sub: sub,
         };
@@ -211,6 +217,7 @@ impl ShortsPage {
             if let Some(tok) = self.continuation.take() {
                 let reel = self.reel_feed;
                 cx.spawn(async move |this, cx| {
+                    let tok_retry = tok.clone();
                     let res = blocking(move || {
                         if reel {
                             innertube::shorts_feed(Some(&tok), None)
@@ -232,17 +239,26 @@ impl ShortsPage {
                         }
                     })
                     .await;
-                    if let Ok((items, cont)) = res {
-                        let _ = this.update(cx, |t, cx| {
-                            t.continuation = cont;
-                            let settings = store::settings_snapshot();
-                            for v in items {
-                                if !t.list.iter().any(|x| x.id == v.id) && !store::is_filtered(&VideoItem { is_short: false, ..v.clone() }, &settings) {
-                                    t.list.push(v);
+                    match res {
+                        Ok((items, cont)) => {
+                            let _ = this.update(cx, |t, cx| {
+                                t.continuation = cont;
+                                let settings = store::settings_snapshot();
+                                for v in items {
+                                    if !t.list.iter().any(|x| x.id == v.id) && !store::is_filtered(&VideoItem { is_short: false, ..v.clone() }, &settings) {
+                                        t.list.push(v);
+                                    }
                                 }
-                            }
-                            cx.notify();
-                        });
+                                cx.notify();
+                            });
+                        }
+                        Err(_) => {
+                            let _ = this.update(cx, |t, _| {
+                                if t.continuation.is_none() {
+                                    t.continuation = Some(tok_retry);
+                                }
+                            });
+                        }
                     }
                 })
                 .detach();
@@ -251,7 +267,7 @@ impl ShortsPage {
     }
 
     fn fetch_meta(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.meta.contains_key(&id) {
+        if self.meta.contains_key(&id) || !self.meta_loading.insert(id.clone()) {
             return;
         }
         self.meta.insert(id.clone(), WatchInfo { id: id.clone(), ..Default::default() });
@@ -259,6 +275,7 @@ impl ShortsPage {
             let id2 = id.clone();
             let res = blocking(move || innertube::watch_next(&id2, None)).await;
             let _ = this.update(cx, |t, cx| {
+                t.meta_loading.remove(&id);
                 match res {
                     Ok(w) => {
                         if let Some(v) = t.list.iter_mut().find(|v| v.id == id) {
@@ -302,20 +319,26 @@ impl ShortsPage {
             return;
         }
         self.comments_for = id.clone();
+        self.comments_generation += 1;
         self.replies.clear();
+        self.loading_replies.clear();
         let token = self.meta.get(&id).and_then(|w| w.comments_token.clone());
         let Some(token) = token else {
-            // still waiting for the watch info, or comments are off
-            let pending = self.meta.get(&id).map(|w| w.title.is_empty()).unwrap_or(true);
+            // still waiting for the watch info, or retry if the initial fetch failed
+            if !self.meta.contains_key(&id) {
+                self.fetch_meta(id.clone(), cx);
+            }
+            let pending = self.meta_loading.contains(&id) || self.meta.get(&id).is_some_and(|w| w.title.is_empty());
             self.comments = if pending { None } else { Some(Load::Error("Comments are turned off.".into())) };
             cx.notify();
             return;
         };
+        let gen_ = self.comments_generation;
         self.comments = Some(Load::Loading);
         cx.spawn(async move |this, cx| {
             let res = blocking(move || innertube::comments(&token)).await;
             let _ = this.update(cx, |t, cx| {
-                if t.comments_for == id {
+                if t.comments_for == id && t.comments_generation == gen_ {
                     let sort = t.meta.get(&id).map(|w| w.comments_sort.clone()).unwrap_or_default();
                     t.comments = Some(match res {
                         Ok(mut p) => {
@@ -335,21 +358,23 @@ impl ShortsPage {
     }
 
     fn load_comment_page(&mut self, token: String, append: bool, cx: &mut Context<Self>) {
-        if self.comments_more {
+        if append && self.comments_more {
             return;
         }
         self.comments_more = append;
         if !append {
+            self.comments_generation += 1;
             self.comments = Some(Load::Loading);
         }
+        let gen_ = self.comments_generation;
         let id = self.comments_for.clone();
         cx.spawn(async move |this, cx| {
             let res = blocking(move || innertube::comments(&token)).await;
             let _ = this.update(cx, |t, cx| {
-                t.comments_more = false;
-                if t.comments_for != id {
+                if t.comments_for != id || t.comments_generation != gen_ {
                     return;
                 }
+                t.comments_more = false;
                 match (res, append) {
                     (Ok(mut p), false) => {
                         if p.sort_top_token.is_none() && p.sort_new_token.is_none() {
@@ -378,6 +403,10 @@ impl ShortsPage {
     }
 
     fn load_replies(&mut self, comment_id: String, token: String, cx: &mut Context<Self>) {
+        if !self.loading_replies.insert(comment_id.clone()) {
+            return;
+        }
+        let gen_ = self.comments_generation;
         let append = matches!(self.replies.get(&comment_id), Some(Load::Ready(_)));
         if !append {
             self.replies.insert(comment_id.clone(), Load::Loading);
@@ -385,8 +414,9 @@ impl ShortsPage {
         cx.spawn(async move |this, cx| {
             let res = blocking(move || innertube::comments(&token)).await;
             let _ = this.update(cx, |t, cx| {
-                // closed while loading: leave it closed
-                if !t.replies.contains_key(&comment_id) {
+                t.loading_replies.remove(&comment_id);
+                // closed or switched while loading
+                if t.comments_generation != gen_ || !t.replies.contains_key(&comment_id) {
                     return;
                 }
                 match res {
@@ -659,8 +689,7 @@ impl ShortsPage {
             return;
         }
         if !cx.reduce_motion() {
-            let pl = player(cx);
-            let playing = pl.read(cx);
+            let playing = self.player.read(cx);
             let frame = if !playing.audio_only && !playing.loading && playing.video.as_ref().is_some_and(|v| v.id == self.list[self.idx].id) {
                 playing.frame.clone()
             } else {
@@ -677,10 +706,11 @@ impl Render for ShortsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let ui = *cx.global::<UiState>();
-        let pl = player(cx);
-        let playing = pl.read(cx);
+        let playing = self.player.read(cx);
         let ready = playing.playback_ready && self.list.get(self.idx).zip(playing.video.as_ref()).is_some_and(|(short, video)| short.id == video.id);
-        crate::player::shorts_preload::update(&self.list[self.idx..], playing.quality, playing.audio_only, ready);
+        if self.slide.is_none() {
+            crate::player::shorts_preload::update(&self.list[self.idx..], playing.quality, playing.audio_only, ready);
+        }
         if self.initial_play && !self.list.is_empty() {
             // Let the page paint before initializing mpv, including when opening a Short by URL.
             cx.on_next_frame(window, |page, _, cx| {

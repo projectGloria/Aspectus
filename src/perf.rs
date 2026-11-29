@@ -1,6 +1,6 @@
 //! Lightweight performance counters (enabled with ASPECTUS_PERF=1), printed every 2 s.
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub static MPV_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -11,7 +11,6 @@ pub static VIEW_RENDERS: AtomicU64 = AtomicU64::new(0);
 pub static APP_RENDERS: AtomicU64 = AtomicU64::new(0);
 pub static PAGE_RENDERS: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
-static START: OnceLock<Instant> = OnceLock::new();
 
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
@@ -24,9 +23,11 @@ pub fn add(c: &AtomicU64, v: u64) {
 }
 
 pub fn init() {
-    if std::env::var("ASPECTUS_PERF").is_ok() {
+    let enabled = std::env::var("ASPECTUS_PERF")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    if enabled {
         ON.store(true, Ordering::Relaxed);
-        START.get_or_init(Instant::now);
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let t = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);

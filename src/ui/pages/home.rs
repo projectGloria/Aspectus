@@ -371,7 +371,10 @@ impl HomePage {
                             }
                         }
                     }
-                    let p = innertube::explore(EXPLORE[chip - 1].1)?;
+                    let Some(&(_, param)) = EXPLORE.get(chip - 1) else {
+                        anyhow::bail!("unknown explore category");
+                    };
+                    let p = innertube::explore(param)?;
                     Ok((p.items, p.continuation))
                 }
             })

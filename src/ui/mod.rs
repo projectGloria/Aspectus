@@ -116,12 +116,40 @@ pub fn icon(name: &str) -> Svg {
 
 // ───────────────────────── background work ─────────────────────────
 
-/// Runs blocking work on a dedicated OS thread and returns a future for its result.
+/// Runs blocking work on a bounded worker pool and returns a future for its result.
 pub fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = T> {
-    let (tx, rx) = futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
+    use parking_lot::{Condvar, Mutex};
+    use std::collections::VecDeque;
+    use std::sync::OnceLock;
+    type Job = Box<dyn FnOnce() + Send>;
+    static POOL: OnceLock<(Mutex<VecDeque<Job>>, Condvar)> = OnceLock::new();
+    let (queue, cv) = POOL.get_or_init(|| {
+        let pair = (Mutex::new(VecDeque::<Job>::new()), Condvar::new());
+        for i in 0..16 {
+            std::thread::Builder::new()
+                .name(format!("ui-worker-{i}"))
+                .spawn(move || {
+                    let (queue, cv) = POOL.get().unwrap();
+                    loop {
+                        let job = {
+                            let mut q = queue.lock();
+                            while q.is_empty() {
+                                cv.wait(&mut q);
+                            }
+                            q.pop_front().unwrap()
+                        };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                })
+                .ok();
+        }
+        pair
     });
+    let (tx, rx) = futures::channel::oneshot::channel();
+    queue.lock().push_back(Box::new(move || {
+        let _ = tx.send(f());
+    }));
+    cv.notify_one();
     async move { rx.await.expect("worker thread panicked") }
 }
 

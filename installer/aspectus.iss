@@ -73,7 +73,13 @@ Root: HKCU; Subkey: "Software\Classes\aspectus\shell\open\command"; ValueType: s
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall runascurrentuser
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}"
+Type: filesandordirs; Name: "{app}\vulkan"
+Type: files; Name: "{app}\{#AppExe}"
+Type: files; Name: "{app}\libmpv-2.dll"
+Type: files; Name: "{app}\LICENSE.txt"
+Type: files; Name: "{app}\README.md"
+Type: files; Name: "{app}\aspectus.portable"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 function IsPortableUpdate: Boolean;

@@ -98,6 +98,7 @@ pub fn set_window_icon(window: &Window) {
         fn GetModuleHandleW(name: *const u16) -> isize;
     }
     const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x8000;
     const WM_SETICON: u32 = 0x0080;
     const SM_CXICON: i32 = 11;
     const SM_CXSMICON: i32 = 49;
@@ -108,8 +109,8 @@ pub fn set_window_icon(window: &Window) {
         let inst = GetModuleHandleW(std::ptr::null());
         let big_size = GetSystemMetrics(SM_CXICON).max(32);
         let small_size = GetSystemMetrics(SM_CXSMICON).max(16);
-        let big = LoadImageW(inst, id, IMAGE_ICON, big_size, big_size, 0);
-        let small = LoadImageW(inst, id, IMAGE_ICON, small_size, small_size, 0);
+        let big = LoadImageW(inst, id, IMAGE_ICON, big_size, big_size, LR_SHARED);
+        let small = LoadImageW(inst, id, IMAGE_ICON, small_size, small_size, LR_SHARED);
         if big != 0 {
             SendMessageW(w.hwnd.get(), WM_SETICON, 1, big);
         }

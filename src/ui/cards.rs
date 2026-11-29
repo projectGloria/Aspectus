@@ -245,7 +245,7 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     }));
     let id2 = v.id.clone();
     extras.push(MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
-        let _ = open::that(format!("https://www.youtube.com/watch?v={id2}"));
+        crate::ui::open_web(&format!("https://www.youtube.com/watch?v={id2}"));
     }));
     let hid_id = v.id.clone();
     let hid_title = v.title.clone();
@@ -272,7 +272,7 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
             cx.refresh_windows();
         }));
     }
-    if is_watched_in_history(&v.id) {
+    if store::playback_position(&v.id).is_some() {
         let id3 = v.id.clone();
         items.push(MenuItem::new("eye-off", t("Remove from history"), move |_, cx| {
             store::history_remove(&id3);
@@ -282,10 +282,6 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     }
     items.extend(extras);
     items
-}
-
-fn is_watched_in_history(id: &str) -> bool {
-    store::progress_map().contains_key(id)
 }
 
 fn more_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {

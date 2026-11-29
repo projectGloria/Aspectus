@@ -187,7 +187,7 @@ pub fn parse_duration(s: &str) -> Option<u64> {
     let mut total = 0u64;
     for part in s.split(':') {
         let n: u64 = part.trim().parse().ok()?;
-        total = total * 60 + n;
+        total = total.saturating_mul(60).saturating_add(n);
     }
     Some(total)
 }
@@ -237,17 +237,17 @@ fn relative_secs(s: &str) -> Option<i64> {
     }
     if u == "m" {
         return if attached {
-            Some(n * 60)
+            Some(n.saturating_mul(60))
         } else if lower.contains("il y a") {
             // "il y a 1 m." is a month in French's short form
-            Some(n * 30 * 86400)
+            Some(n.saturating_mul(30 * 86400))
         } else {
             None
         };
     }
     if u == "ay" {
         // Turkish month ("2 ay önce")
-        return Some(n * 30 * 86400);
+        return Some(n.saturating_mul(30 * 86400));
     }
     const MIN: i64 = 60;
     const HOUR: i64 = 3600;
@@ -292,7 +292,7 @@ fn relative_secs(s: &str) -> Option<i64> {
     for (prefixes, secs) in UNITS {
         // "s" and "a" only as the whole unit ("5s", "il y a 16 a"), as before
         if prefixes.iter().any(|x| if *x == "s" || *x == "a" { u == *x } else { u.starts_with(x) }) {
-            return Some(n * secs);
+            return Some(n.saturating_mul(*secs));
         }
     }
     None
@@ -480,7 +480,30 @@ pub fn relative_from_ts(ts: i64) -> String {
 
 /// "27K", "1.2M", "27,124", "3 likes" -> a number; None without digits.
 pub fn parse_count(s: &str) -> Option<u64> {
-    let t: String = s.trim().chars().filter(|c| *c != ',' && !c.is_whitespace()).collect();
+    let raw: String = s.trim().chars().filter(|c| !c.is_whitespace()).collect();
+    let has_suffix = raw
+        .chars()
+        .find(|c| !(c.is_ascii_digit() || *c == '.' || *c == ','))
+        .is_some_and(|c| matches!(c.to_ascii_uppercase(), 'K' | 'M' | 'B'));
+    let t = if has_suffix {
+        // Handle European decimal comma like "1,2K" or "1,25M" when there's a single comma with < 3 trailing digits.
+        if raw.matches(',').count() == 1 && !raw.contains('.') {
+            if let Some(comma) = raw.find(',') {
+                let after_digits = raw[comma + 1..].chars().take_while(|c| c.is_ascii_digit()).count();
+                if after_digits > 0 && after_digits < 3 {
+                    raw.replacen(',', ".", 1)
+                } else {
+                    raw.replace(',', "")
+                }
+            } else {
+                raw
+            }
+        } else {
+            raw.replace(',', "")
+        }
+    } else {
+        raw.replace(',', "")
+    };
     let end = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
     let num: f64 = t[..end].parse().ok()?;
     let mult = match t[end..].chars().next().map(|c| c.to_ascii_uppercase()) {

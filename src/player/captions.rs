@@ -381,7 +381,7 @@ fn parse_vtt(raw: &str) -> Option<Vec<Cue>> {
     let mut skipped = false;
     while let Some(first) = lines.next() {
         if first.is_empty() { continue; }
-        if first.starts_with("NOTE") || first == "STYLE" || first == "REGION" {
+        if first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t") || first == "STYLE" || first == "REGION" {
             if first == "STYLE" && !cues.is_empty() { return None; }
             for line in lines.by_ref() {
                 if line.is_empty() { break; }
@@ -394,6 +394,9 @@ fn parse_vtt(raw: &str) -> Option<Vec<Cue>> {
         let end_index = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let (Some(start), Some(end)) = (timestamp(java_trim(start)), timestamp(&rest[..end_index])) else {
             // The original decoder skips bad headers rather than losing the whole track.
+            for line in lines.by_ref() {
+                if line.is_empty() { break; }
+            }
             skipped = true;
             continue;
         };

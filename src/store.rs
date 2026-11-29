@@ -344,11 +344,27 @@ pub(crate) fn settings_from_value(raw: serde_json::Value) -> Settings {
 }
 
 fn write_settings_file(s: &Settings) -> Result<()> {
+    use std::io::Write;
     let path = settings_file();
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(s)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    drop(f);
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap().into())
 }
 
 fn normalize_settings(s: &mut Settings) {
@@ -384,10 +400,17 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     // can't both start from the same old copy and drop one of them
     static WRITE: Mutex<()> = Mutex::new(());
     let _w = WRITE.lock();
+    let prev_proxy = settings_snapshot().proxy.clone();
+    let prev_ipv4 = settings_snapshot().ipv4_only;
     let mut s = (*settings_snapshot()).clone();
     f(&mut s);
-    let _ = write_settings_file(&s);
+    if let Err(e) = write_settings_file(&s) {
+        eprintln!("[store] failed to write settings.json: {e}");
+    }
     let _ = save_setting_json("settings", &s);
+    if prev_proxy != s.proxy || prev_ipv4 != s.ipv4_only {
+        crate::api::streams::clear_cache();
+    }
     let mut current = settings_lock().write();
     if current.history_enabled != s.history_enabled {
         HISTORY_RECORDING_REVISION.fetch_add(1, Ordering::Relaxed);
@@ -428,24 +451,23 @@ fn make_private(_dir: &std::path::Path) {}
 pub fn data_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        // a separate profile (portable use, clean test runs)
-        if let Some(d) = std::env::var_os("ASPECTUS_DATA_DIR").filter(|d| !d.is_empty()) {
+        let d = if let Some(d) = std::env::var_os("ASPECTUS_DATA_DIR").filter(|d| !d.is_empty()) {
             let d = PathBuf::from(d);
             let _ = std::fs::create_dir_all(&d);
             make_private(&d);
-            return d;
-        }
-        // tests never touch the real profile
-        #[cfg(test)]
-        {
+            d
+        } else if cfg!(test) {
+            // tests never touch the real profile
             let d = std::env::temp_dir().join(format!("aspectus-test-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&d);
-            return d;
-        }
-        let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        let d = base.join("Aspectus");
-        let _ = std::fs::create_dir_all(&d);
-        make_private(&d);
+            d
+        } else {
+            let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+            let d = base.join("Aspectus");
+            let _ = std::fs::create_dir_all(&d);
+            make_private(&d);
+            d
+        };
         // A -wal/-shm left without its database belongs to some other copy of it;
         // SQLite would replay it onto whatever database is put there next and
         // damage it, so drop it before anything opens the database.
@@ -463,6 +485,7 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS profile_channels (profile_id INTEGER NOT NULL, channel_id TEXT NOT NULL, PRIMARY KEY(profile_id, channel_id));
      CREATE TABLE IF NOT EXISTS history (video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL, progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0);
+     CREATE INDEX IF NOT EXISTS idx_history_watched_at ON history(watched_at DESC);
      CREATE TABLE IF NOT EXISTS history_sync (video_id TEXT PRIMARY KEY, account TEXT, remote_progress REAL, local_updated_at INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0);
      CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, protected INTEGER NOT NULL DEFAULT 0, yt_id TEXT);
      CREATE TABLE IF NOT EXISTS playlist_items (playlist_id INTEGER NOT NULL, video_id TEXT NOT NULL, json TEXT NOT NULL, added_at INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(playlist_id, video_id));
@@ -657,6 +680,104 @@ pub fn kv_set(key: &str, v: &str) {
     let _ = save_setting_json(key, &v);
 }
 
+#[cfg(windows)]
+mod dpapi {
+    use base64::Engine;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            data_descr: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            data_descr: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    pub fn protect(plain: &str) -> Option<String> {
+        let mut bytes = plain.as_bytes().to_vec();
+        let in_blob = DataBlob { cb_data: bytes.len() as u32, pb_data: bytes.as_mut_ptr() };
+        let mut out_blob = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+        let ok = unsafe {
+            CryptProtectData(&in_blob, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), CRYPTPROTECT_UI_FORBIDDEN, &mut out_blob)
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let enc = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(enc);
+        unsafe { LocalFree(out_blob.pb_data.cast()) };
+        Some(format!("dpapi:{b64}"))
+    }
+
+    pub fn unprotect(stored: &str) -> Option<String> {
+        let b64 = stored.strip_prefix("dpapi:")?;
+        let mut enc = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+        let in_blob = DataBlob { cb_data: enc.len() as u32, pb_data: enc.as_mut_ptr() };
+        let mut out_blob = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+        let ok = unsafe {
+            CryptUnprotectData(&in_blob, std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), CRYPTPROTECT_UI_FORBIDDEN, &mut out_blob)
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let plain = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        let s = String::from_utf8(plain.to_vec()).ok();
+        unsafe { LocalFree(out_blob.pb_data.cast()) };
+        s
+    }
+}
+
+pub fn kv_set_secret(key: &str, v: &str) {
+    if v.is_empty() {
+        kv_set(key, "");
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(enc) = dpapi::protect(v) {
+        kv_set(key, &enc);
+        return;
+    }
+    kv_set(key, v);
+}
+
+pub fn kv_get_secret(key: &str) -> Option<String> {
+    let raw = kv_get(key)?;
+    if raw.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    if raw.starts_with("dpapi:") {
+        return dpapi::unprotect(&raw);
+    }
+    Some(raw)
+}
+
 // ───────────────────────── subscriptions & profiles ─────────────────────────
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -668,13 +789,13 @@ pub struct Subscription {
 
 pub fn subscriptions() -> Vec<Subscription> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE")
-        .unwrap();
-    st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? }))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+    let Ok(mut st) = conn.prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? })) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 pub fn is_subscribed(channel_id: &str) -> bool {
@@ -695,6 +816,19 @@ pub fn subscribe(channel_id: &str, name: &str, avatar: Option<&str>) {
     bump_generation();
 }
 
+pub fn update_subscription_meta(channel_id: &str, name: &str, avatar: Option<&str>) {
+    let changed = db()
+        .lock()
+        .execute(
+            "UPDATE subscriptions SET name=?2, avatar=COALESCE(?3, avatar) WHERE channel_id=?1",
+            params![channel_id, name, avatar],
+        )
+        .unwrap_or(0);
+    if changed > 0 {
+        bump_generation();
+    }
+}
+
 pub fn unsubscribe(channel_id: &str) {
     let conn = db().lock();
     let _ = conn.execute("DELETE FROM subscriptions WHERE channel_id=?1", [channel_id]);
@@ -713,15 +847,19 @@ pub struct Profile {
 
 pub fn profiles() -> Vec<Profile> {
     let conn = db().lock();
-    let mut st = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id").unwrap();
-    let mut ps: Vec<Profile> = st
-        .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] }))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
+    let Ok(mut st) = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] })) else {
+        return Vec::new();
+    };
+    let mut ps: Vec<Profile> = rows.filter_map(Result::ok).collect();
     for p in ps.iter_mut() {
-        let mut st = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1").unwrap();
-        p.channels = st.query_map([p.id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
+        if let Ok(mut st) = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1") {
+            if let Ok(ch) = st.query_map([p.id], |r| r.get(0)) {
+                p.channels = ch.filter_map(Result::ok).collect();
+            }
+        }
     }
     ps
 }
@@ -861,32 +999,35 @@ pub fn history_progress_queued(video_id: &str, progress: f64, duration: f64, wai
 
 pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC")
-        .unwrap();
+    let Ok(mut st) = conn.prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC") else {
+        return Vec::new();
+    };
     let q = query.to_lowercase();
-    st.query_map([], |r| {
+    let Ok(rows) = st.query_map([], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
-    })
-    .unwrap()
-    .filter_map(Result::ok)
-    .filter_map(|(j, t, p, d)| {
-        let v: VideoItem = serde_json::from_str(&j).ok()?;
-        Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
-    })
-    .filter(|h| q.is_empty() || h.video.title.to_lowercase().contains(&q) || h.video.channel_name.to_lowercase().contains(&q))
-    .take(limit)
-    .collect()
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok)
+        .filter_map(|(j, t, p, d)| {
+            let v: VideoItem = serde_json::from_str(&j).ok()?;
+            Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
+        })
+        .filter(|h| q.is_empty() || h.video.title.to_lowercase().contains(&q) || h.video.channel_name.to_lowercase().contains(&q))
+        .take(limit)
+        .collect()
 }
 
 /// video_id -> (progress, duration)
 pub fn progress_map() -> HashMap<String, (f64, f64)> {
     let conn = db().lock();
-    let mut st = conn.prepare("SELECT video_id, progress, duration FROM history").unwrap();
-    st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?))))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+    let Ok(mut st) = conn.prepare("SELECT video_id, progress, duration FROM history") else {
+        return HashMap::new();
+    };
+    let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)))) else {
+        return HashMap::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 pub fn playback_position(video_id: &str) -> Option<(f64, f64)> {
@@ -1112,13 +1253,14 @@ pub fn search_history_add(q: &str) {
 
 pub fn search_history(prefix: &str, limit: usize) -> Vec<String> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT query FROM search_history WHERE query LIKE ?1 ORDER BY at DESC LIMIT ?2")
-        .unwrap();
-    st.query_map(params![format!("{}%", prefix.replace('%', "")), limit as i64], |r| r.get(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+    let Ok(mut st) = conn.prepare("SELECT query FROM search_history WHERE query LIKE ?1 ESCAPE '\\' ORDER BY at DESC LIMIT ?2") else {
+        return Vec::new();
+    };
+    let escaped = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let Ok(rows) = st.query_map(params![format!("{escaped}%"), limit as i64], |r| r.get(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 /// Adds searches made on other devices without moving existing entries;
@@ -1151,14 +1293,14 @@ pub struct LocalPlaylist {
 
 pub fn playlists() -> Vec<LocalPlaylist> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare(
-            "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
-                    (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
-             FROM playlists p ORDER BY p.protected DESC, p.created_at",
-        )
-        .unwrap();
-    st.query_map([], |r| {
+    let Ok(mut st) = conn.prepare(
+        "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
+                (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
+         FROM playlists p ORDER BY p.protected DESC, p.created_at",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| {
         let j: Option<String> = r.get(4)?;
         Ok(LocalPlaylist {
             id: r.get(0)?,
@@ -1167,10 +1309,10 @@ pub fn playlists() -> Vec<LocalPlaylist> {
             count: r.get::<_, i64>(3)? as usize,
             thumbnail: j.and_then(|j| serde_json::from_str::<VideoItem>(&j).ok()).map(|v| v.thumbnail),
         })
-    })
-    .unwrap()
-    .filter_map(Result::ok)
-    .collect()
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 pub fn playlist_create(name: &str) -> i64 {
@@ -1190,20 +1332,28 @@ pub fn playlist_rename(id: i64, name: &str) {
 }
 
 pub fn playlist_delete(id: i64) {
-    let conn = db().lock();
-    let _ = conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
-    let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
-    bump_generation();
+    let mut conn = db().lock();
+    if let Ok(tx) = conn.transaction() {
+        let deleted = tx.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]).unwrap_or(0);
+        if deleted > 0 {
+            let _ = tx.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+        }
+        let _ = tx.commit();
+        if deleted > 0 {
+            bump_generation();
+        }
+    }
 }
 
 pub fn playlist_items(id: i64) -> Vec<VideoItem> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY position")
-        .unwrap();
-    st.query_map([id], |r| r.get::<_, String>(0))
-        .unwrap()
-        .filter_map(Result::ok)
+    let Ok(mut st) = conn.prepare("SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY position") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([id], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok)
         .filter_map(|j| serde_json::from_str(&j).ok())
         .collect()
 }
@@ -1243,29 +1393,42 @@ pub fn playlist_contains(id: i64, video_id: &str) -> bool {
 
 /// Moves an item up (-1) or down (+1).
 pub fn playlist_move(id: i64, video_id: &str, delta: i64) {
-    let items = playlist_items(id);
-    let Some(idx) = items.iter().position(|v| v.id == video_id) else { return };
+    let mut conn = db().lock();
+    let mut ids: Vec<String> = {
+        let Ok(mut st) = conn.prepare("SELECT video_id FROM playlist_items WHERE playlist_id=?1 ORDER BY position") else {
+            return;
+        };
+        let Ok(rows) = st.query_map([id], |r| r.get::<_, String>(0)) else {
+            return;
+        };
+        rows.filter_map(Result::ok).collect()
+    };
+    let Some(idx) = ids.iter().position(|v| v == video_id) else { return };
     let target = idx as i64 + delta;
-    if target < 0 || target >= items.len() as i64 {
+    if target < 0 || target >= ids.len() as i64 {
         return;
     }
-    let mut ids: Vec<String> = items.iter().map(|v| v.id.clone()).collect();
     ids.swap(idx, target as usize);
-    let conn = db().lock();
-    for (i, vid) in ids.iter().enumerate() {
-        let _ = conn.execute(
-            "UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND video_id=?2",
-            params![id, vid, i as i64],
-        );
+    if let Ok(tx) = conn.transaction() {
+        for (i, vid) in ids.iter().enumerate() {
+            let _ = tx.execute(
+                "UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND video_id=?2",
+                params![id, vid, i as i64],
+            );
+        }
+        let _ = tx.commit();
     }
 }
 
 pub fn saved_playlists() -> Vec<crate::api::types::PlaylistItem> {
     let conn = db().lock();
-    let mut st = conn.prepare("SELECT json FROM saved_playlists ORDER BY added_at DESC").unwrap();
-    st.query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .filter_map(Result::ok)
+    let Ok(mut st) = conn.prepare("SELECT json FROM saved_playlists ORDER BY added_at DESC") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok)
         .filter_map(|j| serde_json::from_str(&j).ok())
         .collect()
 }
@@ -1475,6 +1638,37 @@ mod settings_tests {
         assert!(names.iter().any(|n| n.contains("damaged")), "the damaged file is kept: {names:?}");
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security_and_playlist_tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_secret_round_trip() {
+        let _ = db();
+        kv_set_secret("test_secret_key", "top-secret-token-123");
+        assert_eq!(kv_get_secret("test_secret_key").as_deref(), Some("top-secret-token-123"));
+        #[cfg(windows)]
+        {
+            let raw = kv_get("test_secret_key").unwrap();
+            assert!(raw.starts_with("dpapi:"), "expected DPAPI prefix, got {raw}");
+        }
+        kv_set_secret("test_secret_key", "");
+        assert_eq!(kv_get_secret("test_secret_key"), None);
+    }
+
+    #[test]
+    fn protected_playlist_delete_preserves_items() {
+        let _ = db();
+        let watch_later = playlists().into_iter().find(|p| p.protected).expect("Watch later exists");
+        let vid = crate::api::types::VideoItem { id: "prot_test_1".into(), title: "Keep me".into(), ..Default::default() };
+        playlist_add(watch_later.id, &vid);
+        playlist_delete(watch_later.id);
+        let items = playlist_items(watch_later.id);
+        assert!(items.iter().any(|v| v.id == "prot_test_1"));
+        playlist_remove(watch_later.id, "prot_test_1");
     }
 }
 

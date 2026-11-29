@@ -58,13 +58,34 @@ pub(crate) fn start(address: Ipv4Addr, window: AnyWindowHandle, cx: &mut App) ->
     let shutdown = stopped.clone();
     let (send, mut incoming) = mpsc::channel(8);
     std::thread::Builder::new().name("lan-cast".into()).spawn(move || {
-        let mut send = send;
+        use std::sync::atomic::AtomicUsize;
+        let active = Arc::new(AtomicUsize::new(0));
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = reply(stream, &secret, |route| send.try_send(route).is_ok());
+                    if active.fetch_add(1, Ordering::Relaxed) >= 8 {
+                        active.fetch_sub(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let secret = secret.clone();
+                    let send = send.clone();
+                    let active = active.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let mut send = send;
+                        let _ = reply(stream, &secret, |route| send.try_send(route).is_ok());
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(_) => break,
@@ -124,6 +145,7 @@ const FORM: &str = "<!doctype html><meta charset=utf-8><meta name=viewport conte
     <label>YouTube link <input name=url type=url required></label> <button>Play</button></form></main>";
 
 fn reply(mut socket: TcpStream, token: &str, accept: impl FnOnce(Route) -> bool) -> std::io::Result<()> {
+    socket.set_nonblocking(false)?;
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut request = BufReader::new(RequestReader {
         socket: &mut socket,

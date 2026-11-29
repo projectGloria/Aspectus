@@ -23,7 +23,7 @@ pub fn available() -> bool {
 
 /// A fingerprint of the newest history entries, so a fresh watch rebuilds the feed.
 fn history_mark() -> u64 {
-    crate::store::history_list("", 3).iter().map(|h| h.watched_at as u64).sum()
+    crate::store::history_list("", 3).iter().fold(0u64, |acc, h| acc.wrapping_add(h.watched_at as u64))
 }
 
 /// Videos related to the local watch and search history, newest interests first,

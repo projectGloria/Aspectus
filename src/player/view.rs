@@ -97,6 +97,8 @@ pub struct PlayerView {
     player: Entity<Player>,
     /// Repaints "Stats for nerds" every second while it's open (one task, not one per frame)
     stats_tick: Option<Task<()>>,
+    stats_rows: Vec<(&'static str, String)>,
+    hide_task: Option<Task<()>>,
     pub mini: bool,
     /// shown in the picture-in-picture window
     pub pip: bool,
@@ -139,6 +141,8 @@ impl PlayerView {
         let sub = cx.observe(&player, |_, _, cx| cx.notify());
         Self {
             stats_tick: None,
+            stats_rows: Vec::new(),
+            hide_task: None,
             player,
             mini,
             pip: false,
@@ -171,7 +175,7 @@ impl PlayerView {
         self.show_until = Instant::now() + hide;
         cx.notify();
         let until = self.show_until;
-        cx.spawn(async move |this, cx| {
+        self.hide_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(hide + Duration::from_millis(100)).await;
             let _ = this.update(cx, |v, cx| {
                 if v.show_until == until {
@@ -184,8 +188,7 @@ impl PlayerView {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn frac_in(b: Bounds<Pixels>, x: Pixels) -> f32 {
@@ -769,7 +772,7 @@ impl Render for PlayerView {
             self.vol_hover = false;
         }
         if show {
-            if !self.mini && !self.pip && store::settings_snapshot().show_player_title {
+            if !self.mini && !self.pip && settings.show_player_title {
                 if let Some(v) = &self.player.read(cx).video {
                     root = root.child(
                         div()
@@ -1233,8 +1236,8 @@ impl PlayerView {
             || crate::player::controller::player(cx) == self.player && crate::ui::app::has_autoplay_next(cx);
         let chapter_title = pl.current_chapter().map(|c| c.title.clone());
         let is_live = pl.streams.as_ref().map(|s| s.is_live).unwrap_or(false);
-        let sb_show = store::settings_snapshot().sponsorblock;
-        let sb_actions = store::settings_snapshot().sb_actions.clone();
+        let sb_show = st.sponsorblock;
+        let sb_actions = st.sb_actions.clone();
         let frac = if duration > 0.0 { (time / duration) as f32 } else { 0.0 };
         let hover = self.hover_frac.filter(|_| duration > 0.0 && self.hovering);
         let accent = p.accent;
@@ -1255,7 +1258,7 @@ impl PlayerView {
         let active = hover.is_some() || self.drag_seek.is_some();
         let hover_t = hover.map(|h| h as f64 * duration);
         let mut spans: Vec<(f32, f32)> = Vec::new();
-        if duration > 0.0 && !chapters.is_empty() && !store::settings_snapshot().hide_chapters {
+        if duration > 0.0 && !chapters.is_empty() && !st.hide_chapters {
             for (i, c) in chapters.iter().enumerate() {
                 let a = (c.start / duration).clamp(0.0, 1.0) as f32;
                 let b = chapters.get(i + 1).map(|n| (n.start / duration) as f32).unwrap_or(1.0).clamp(a, 1.0);
@@ -1373,7 +1376,7 @@ impl PlayerView {
                 let k = 192.0 / sb.width.max(1) as f32;
                 (px(sb.width as f32 * k), px(sb.height as f32 * k))
             }).unwrap_or((px(192.), px(108.)));
-            let sb_el = storyboard.as_ref().filter(|_| store::settings_snapshot().show_storyboard).and_then(|sb| {
+            let sb_el = storyboard.as_ref().filter(|_| st.show_storyboard).and_then(|sb| {
                 let (url, col, row) = sb.frame_at(t, duration)?;
                 Some(
                     div()
@@ -1540,7 +1543,7 @@ impl PlayerView {
                         .child(time_text),
                 )
             })
-            .when_some(chapter_title.filter(|_| !narrow && !store::settings_snapshot().hide_chapters), |d, c| {
+            .when_some(chapter_title.filter(|_| !narrow && !st.hide_chapters), |d, c| {
                 d.child(
                     div()
                         .id("c-chapter")
@@ -1602,7 +1605,7 @@ impl PlayerView {
             // youtube.com's bar, right side: Autoplay, Subtitles/CC, Settings, Miniplayer,
             // Theater, Fullscreen
             .when(!self.pip && !narrow && !ui.shorts, |d| {
-                let on = store::settings_snapshot().autoplay_next;
+                let on = st.autoplay_next;
                 d.child(
                     div()
                         .id("c-autoplay")
@@ -1716,7 +1719,7 @@ impl PlayerView {
                         0.,
                         0.,
                         0.,
-                        match store::settings_snapshot().controls_shade.as_str() {
+                        match st.controls_shade.as_str() {
                             "light" => 0.45,
                             "strong" => 0.92,
                             _ => 0.75,
@@ -1772,15 +1775,17 @@ impl PlayerView {
 
     /// The "Stats for nerds" panel; refreshes itself every second while open.
     fn render_stats(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self.player.read(cx).stats();
         if self.stats_tick.is_none() {
+            self.stats_rows = self.player.read(cx).stats();
             self.stats_tick = Some(cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(Duration::from_millis(1000)).await;
                 let open = this.update(cx, |this, cx| {
                     let open = this.player.read(cx).show_stats;
                     if open {
+                        this.stats_rows = this.player.read(cx).stats();
                         cx.notify();
                     } else {
+                        this.stats_rows.clear();
                         this.stats_tick = None;
                     }
                     open
@@ -1790,6 +1795,7 @@ impl PlayerView {
                 }
             }));
         }
+        let rows = self.stats_rows.clone();
         let player = self.player.clone();
         div()
             .id("stats")

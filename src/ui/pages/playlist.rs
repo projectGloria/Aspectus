@@ -232,7 +232,17 @@ impl PlaylistPage {
                         more.extend(vids);
                         pager.advance(next);
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        if let Some(left) = pager.take_next() {
+                            // Restore remaining continuation token on mid-loop failure
+                            let _ = this.update_in(cx, |this, _, _| {
+                                if this.load_serial == serial && this.continuation.is_none() {
+                                    this.continuation = Some(left);
+                                }
+                            });
+                        }
+                        break;
+                    }
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
@@ -375,16 +385,10 @@ impl Render for PlaylistPage {
         }
         let p = pal(cx);
         let has_more = self.continuation.is_some();
-        if has_more && !self.loading_more {
-            if !self.load_failed {
-                cx.defer_in_entity(|this, cx| this.start_loading_remaining(cx));
-            } else if near_bottom(&self.scroll, 900.0) {
-                self.load_failed = false;
-                cx.defer_in_entity(|this, cx| this.start_loading_remaining(cx));
-            }
+        if has_more && !self.loading_more && !self.load_failed {
+            cx.defer_in_entity(|this, cx| this.start_loading_remaining(cx));
         }
-        let videos = self.videos.ready().cloned().unwrap_or_default();
-        let thumb = videos.first().map(|v| v.thumbnail.clone());
+        let thumb = self.videos.ready().and_then(|v| v.first()).map(|v| v.thumbnail.clone());
         let radius = rems(0.75 * thumbnail_corner_scale());
         let local_id = if let Source::Local(id) = self.source { Some(id) } else { None };
         let remote_info = self.info.clone();
@@ -441,8 +445,9 @@ impl Render for PlaylistPage {
                 )
             })
             .child({
-                let total: u64 = videos.iter().filter_map(|v| v.duration_secs).sum();
-                let count = self.count_text.clone().unwrap_or_else(|| tf!("{0} videos", videos.len()));
+                let vids = self.videos.ready();
+                let total: u64 = vids.map(|list| list.iter().filter_map(|v| v.duration_secs).sum()).unwrap_or(0);
+                let count = self.count_text.clone().unwrap_or_else(|| tf!("{0} videos", vids.map(|l| l.len()).unwrap_or(0)));
                 let dur = if total >= 3600 { tf!("{0} h {1} min", total / 3600, (total % 3600) / 60) } else if total > 0 { tf!("{0} min", total / 60) } else { String::new() };
                 selectable_text("pl-meta", if dur.is_empty() { count } else { format!("{count}, {dur}") }).text_xs().text_color(p.text2)
             })
@@ -454,11 +459,13 @@ impl Render for PlaylistPage {
                         let vids = this.videos.ready().cloned().unwrap_or_default();
                         crate::downloads::start_many(vids, cx);
                     })))
-                    .child(icon_button("pl-share", "share-2", cx).bg(p.chip).on_click(cx.listener(|this, _, _, cx| {
-                        if let Source::Remote(id) = &this.source {
-                            copy_to_clipboard(format!("https://www.youtube.com/playlist?list={id}"), cx);
-                        }
-                    })))
+                    .when(local_id.is_none(), |d| {
+                        d.child(icon_button("pl-share", "share-2", cx).bg(p.chip).on_click(cx.listener(|this, _, _, cx| {
+                            if let Source::Remote(id) = &this.source {
+                                copy_to_clipboard(format!("https://www.youtube.com/playlist?list={id}"), cx);
+                            }
+                        })))
+                    })
                     .when_some(remote_info, |d, info| {
                         d.child(
                             icon_button("pl-save", if saved { "bookmark-check" } else { "bookmark-plus" }, cx).bg(p.chip).on_click(move |_, _, cx| {
@@ -472,9 +479,14 @@ impl Render for PlaylistPage {
                         d.child(pill("pl-rm-watched", Some("list-x"), "Remove watched", cx).on_click(cx.listener(|this, _, window, cx| this.remove_watched(window, cx))))
                     })
                     .when_some(local_id.filter(|_| !self.protected), |d, id| {
+                        let page = cx.entity().downgrade();
                         d.child(icon_button("pl-rename", "pencil", cx).bg(p.chip).on_click(cx.listener(move |_, _, window, cx| {
+                            let page = page.clone();
                             prompt_text("Rename playlist", "Name", window, cx, move |name, _, cx| {
                                 store::playlist_rename(id, &name);
+                                if let Some(p) = page.upgrade() {
+                                    p.update(cx, |p, _| p.reload_local());
+                                }
                                 cx.refresh_windows();
                             });
                         })))

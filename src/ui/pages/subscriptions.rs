@@ -491,7 +491,9 @@ impl Render for ChannelsPage {
         localize_placeholder(&self.filter, "Filter channels", window, cx);
         let p = pal(cx);
         let q = self.filter.read(cx).value().to_lowercase();
-        let subs: Vec<store::Subscription> = store::subscriptions().into_iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect();
+        let all_subs = store::subscriptions();
+        let total_subs = all_subs.len();
+        let subs: Vec<store::Subscription> = all_subs.into_iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect();
         let profiles = store::profiles();
         let cur_profile = self.profile.and_then(|id| profiles.iter().find(|p| p.id == id).cloned());
         let mut pbar = div().flex().items_center().gap_2().flex_wrap().child(chip("mp-none", t("All"), self.profile.is_none(), cx).on_click(cx.listener(|t, _, _, cx| {
@@ -603,7 +605,7 @@ impl Render for ChannelsPage {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(section_title(tf!("Subscriptions ({0})", store::subscriptions().len()), cx))
+                            .child(section_title(tf!("Subscriptions ({0})", total_subs), cx))
                             .child(div().w(px(260.)).px_3().py_1().rounded_full().border_1().border_color(p.border).child(Input::new(&self.filter).appearance(false).cleanable(true))),
                     )
                     .child(pbar)

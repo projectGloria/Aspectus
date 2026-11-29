@@ -120,10 +120,11 @@ pub(crate) fn begin_window_move(window: &Window) {
                 // SAFETY: plain Win32 calls on a live window owned by this process
                 unsafe {
                     let mut p = Pt { x: 0, y: 0 };
-                    GetCursorPos(&mut p);
-                    let lparam = ((p.y as u16 as isize) << 16) | (p.x as u16 as isize);
-                    ReleaseCapture();
-                    PostMessageW(w.hwnd.get(), WM_NCLBUTTONDOWN, HTCAPTION, lparam);
+                    if GetCursorPos(&mut p) != 0 {
+                        let lparam = ((p.y as u16 as isize) << 16) | (p.x as u16 as isize);
+                        ReleaseCapture();
+                        PostMessageW(w.hwnd.get(), WM_NCLBUTTONDOWN, HTCAPTION, lparam);
+                    }
                 }
             }
         }
@@ -145,7 +146,7 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
 /// the PiP window plays it, a placeholder (like YouTube) so the picture
 /// isn't drawn twice.
 pub(super) fn main_surface(view: &Entity<PlayerView>, cx: &App) -> super::slot::SlotFollower {
-    let content = if handle(cx).is_some() {
+    let content = if owner(cx).as_ref() == Some(&player(cx)) {
         placeholder().into_any_element()
     } else {
         view.clone().into_any_element()

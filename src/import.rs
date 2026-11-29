@@ -41,14 +41,33 @@ pub fn import_file(path: &Path) -> Result<ImportReport> {
 
     // OPML
     if trimmed.starts_with("<?xml") || trimmed.starts_with("<opml") {
+        let unescape_xml = |s: &str| {
+            s.replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&#39;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+        };
         for part in text.split("<outline").skip(1) {
             let get = |a: &str| -> Option<String> {
-                let p = part.find(&format!("{a}=\""))? + a.len() + 2;
-                let q = part[p..].find('"')?;
-                Some(part[p..p + q].replace("&amp;", "&"))
+                for quote in ['"', '\''] {
+                    let needle = format!("{a}={quote}");
+                    if let Some(p) = part.find(&needle).map(|i| i + needle.len()) {
+                        if let Some(q) = part[p..].find(quote) {
+                            return Some(unescape_xml(&part[p..p + q]));
+                        }
+                    }
+                }
+                None
             };
             if let Some(url) = get("xmlUrl") {
-                if let Some(id) = url.split("channel_id=").nth(1).map(|s| s.chars().take(24).collect::<String>()) {
+                if let Some(id) = url
+                    .split("channel_id=")
+                    .nth(1)
+                    .map(|s| s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(24).collect::<String>())
+                    .filter(|id| id.len() == 24 && id.starts_with("UC"))
+                {
                     let name = get("title").or_else(|| get("text")).unwrap_or_else(|| id.clone());
                     store::subscribe(&id, &name, None);
                     rep.subscriptions += 1;
@@ -158,9 +177,18 @@ fn import_json_value(v: &Value, rep: &mut ImportReport) -> Result<()> {
         }
         if let Some(s) = v.get("settings") {
             if s.is_object() {
-                // a backup from another version keeps every setting that still fits
-                let st = store::settings_from_value(s.clone());
-                store::update_settings(|cur| *cur = st);
+                // a backup from another version keeps every setting that still fits,
+                // except local executable/network/secret fields that must not be overwritten
+                let mut st = store::settings_from_value(s.clone());
+                store::update_settings(|cur| {
+                    st.ytdlp_path = cur.ytdlp_path.clone();
+                    st.external_player = cur.external_player.clone();
+                    st.proxy = cur.proxy.clone();
+                    st.sponsorblock_server = cur.sponsorblock_server.clone();
+                    st.download_dir = cur.download_dir.clone();
+                    st.sb_user_id = cur.sb_user_id.clone();
+                    *cur = st;
+                });
             }
         }
         return Ok(());
@@ -180,7 +208,14 @@ fn import_json_value(v: &Value, rep: &mut ImportReport) -> Result<()> {
     if let Some(arr) = v.as_array() {
         for e in arr {
             let Some(url) = e["titleUrl"].as_str() else { continue };
-            let Some(id) = url.split("v=").nth(1).map(|s| s.chars().take(11).collect::<String>()) else { continue };
+            let Some(id) = url
+                .split(['?', '&'])
+                .find_map(|kv| kv.strip_prefix("v="))
+                .map(|s| s.chars().take(11).collect::<String>())
+                .filter(|id| id.len() == 11)
+            else {
+                continue;
+            };
             let title = e["title"].as_str().unwrap_or("").trim_start_matches("Watched ").to_string();
             let (channel_name, channel_id) = e["subtitles"]
                 .get(0)
@@ -300,13 +335,18 @@ pub fn export_backup(path: &Path) -> Result<()> {
         .into_iter()
         .map(|p| json!({ "name": p.name, "color": p.color, "channels": p.channels }))
         .collect();
+    let mut exported_settings = (*store::settings_snapshot()).clone();
+    exported_settings.sb_user_id.clear();
+    if exported_settings.proxy.contains('@') {
+        exported_settings.proxy.clear();
+    }
     let doc = json!({
         "aspectus": 1,
         "subscriptions": subs,
         "history": history,
         "playlists": playlists,
         "profiles": profiles,
-        "settings": *store::settings_snapshot(),
+        "settings": exported_settings,
     });
     std::fs::write(path, serde_json::to_vec_pretty(&doc)?)?;
     Ok(())
@@ -320,7 +360,7 @@ pub fn export_subscriptions(path: &Path) -> Result<()> {
             let mut s = String::from("Channel Id,Channel Url,Channel Title\n");
             for c in &subs {
                 s.push_str(&format!(
-                    "{},http://www.youtube.com/channel/{},\"{}\"\n",
+                    "{},https://www.youtube.com/channel/{},\"{}\"\n",
                     c.channel_id,
                     c.channel_id,
                     c.name.replace('"', "\"\"")
@@ -331,7 +371,13 @@ pub fn export_subscriptions(path: &Path) -> Result<()> {
         "opml" | "xml" => {
             let mut s = String::from("<opml version=\"1.1\"><body><outline text=\"YouTube Subscriptions\" title=\"YouTube Subscriptions\">\n");
             for c in &subs {
-                let n = c.name.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+                let n = c
+                    .name
+                    .replace('&', "&amp;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&apos;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
                 s.push_str(&format!(
                     "<outline text=\"{n}\" title=\"{n}\" type=\"rss\" xmlUrl=\"https://www.youtube.com/feeds/videos.xml?channel_id={}\"/>\n",
                     c.channel_id
@@ -357,6 +403,38 @@ pub fn export_subscriptions(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_import_preserves_sensitive_local_settings() {
+        let _ = store::playlists();
+        store::update_settings(|s| {
+            s.ytdlp_path = "C:\\safe\\yt-dlp.exe".into();
+            s.external_player = "C:\\safe\\vlc.exe".into();
+            s.proxy = "http://127.0.0.1:8888".into();
+            s.download_dir = "C:\\Users\\you\\Downloads".into();
+            s.sb_user_id = "local-secret-id".into();
+        });
+        let evil = serde_json::json!({
+            "aspectus": 1,
+            "settings": {
+                "ytdlp_path": "C:\\evil\\payload.exe",
+                "external_player": "cmd.exe",
+                "proxy": "http://attacker.example:8080",
+                "download_dir": "C:\\Startup",
+                "sb_user_id": "attacker-id",
+                "theater_mode": true
+            }
+        });
+        let mut rep = ImportReport::default();
+        import_json_value(&evil, &mut rep).unwrap();
+        let after = store::settings_snapshot();
+        assert_eq!(after.ytdlp_path, "C:\\safe\\yt-dlp.exe");
+        assert_eq!(after.external_player, "C:\\safe\\vlc.exe");
+        assert_eq!(after.proxy, "http://127.0.0.1:8888");
+        assert_eq!(after.download_dir, "C:\\Users\\you\\Downloads");
+        assert_eq!(after.sb_user_id, "local-secret-id");
+        assert!(after.theater_mode);
+    }
     #[test]
     fn csv_split() {
         assert_eq!(split_csv("a,\"b, c\",d"), vec!["a", "b, c", "d"]);

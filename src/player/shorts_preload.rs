@@ -106,15 +106,22 @@ pub fn update(feed: &[VideoItem], quality: u32, audio_only: bool, ready: bool) {
     s.running = true;
     // One worker always takes the nearest missing Short from the latest feed position.
     std::thread::spawn(move || {
+        struct RunningGuard;
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                if let Some(st) = STATE.get() {
+                    st.lock().running = false;
+                }
+            }
+        }
+        let _guard = RunningGuard;
         loop {
             let (id, assets, quality, audio_only) = {
                 let mut s = state.lock();
                 if !s.ready {
-                    s.running = false;
                     return;
                 }
                 let Some(id) = s.next().cloned() else {
-                    s.running = false;
                     return;
                 };
                 let assets = Arc::downgrade(&s.videos.entry(id.clone()).or_default().assets);
@@ -374,7 +381,7 @@ fn preload(id: &str, assets: Weak<Assets>, quality: u32, audio_only: bool) -> Op
         streams::PlaybackStream::Adaptive(video, audio) => [video, audio],
     };
     for format in formats.into_iter().flatten() {
-        if !format.url.contains("googlevideo.com") {
+        if !super::proxy::is_googlevideo_url(&format.url) {
             return None;
         }
         download.cache_media(&format.url, STREAM_PREFIX, true)?;

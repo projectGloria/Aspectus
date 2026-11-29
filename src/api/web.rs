@@ -39,7 +39,7 @@ struct Session {
 fn session() -> &'static Mutex<Option<Arc<Session>>> {
     static S: OnceLock<Mutex<Option<Arc<Session>>>> = OnceLock::new();
     S.get_or_init(|| {
-        let s: Option<Session> = crate::store::kv_get("web_session").and_then(|s| serde_json::from_str(&s).ok());
+        let s: Option<Session> = crate::store::kv_get_secret("web_session").and_then(|s| serde_json::from_str(&s).ok());
         let s = s.filter(|s| has_login(&s.cookies)).map(|mut s| {
             if s.history_key.is_none() {
                 s.history_key = Some(rand::random());
@@ -52,7 +52,7 @@ fn session() -> &'static Mutex<Option<Arc<Session>>> {
 }
 
 fn save(s: Option<&Session>) {
-    crate::store::kv_set("web_session", &s.map(|s| serde_json::to_string(s).unwrap_or_default()).unwrap_or_default());
+    crate::store::kv_set_secret("web_session", &s.map(|s| serde_json::to_string(s).unwrap_or_default()).unwrap_or_default());
 }
 
 fn has_login(c: &BTreeMap<String, String>) -> bool {
@@ -100,8 +100,10 @@ pub fn write_cookies_file() -> Option<PathBuf> {
         let s = s.as_ref()?;
         let mut t = String::from("# Netscape HTTP Cookie File\n");
         for (k, v) in &s.cookies {
+            let k_clean: String = k.chars().filter(|&c| !matches!(c, '\r' | '\n' | '\t')).collect();
+            let v_clean: String = v.chars().filter(|&c| !matches!(c, '\r' | '\n' | '\t')).collect();
             // domain, include subdomains, path, secure, expiry, name, value
-            t.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{k}\t{v}\n"));
+            t.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{k_clean}\t{v_clean}\n"));
         }
         t
     };
@@ -137,7 +139,16 @@ pub fn sweep_cookie_files() {
 }
 
 fn cookie_header(session: &Session) -> String {
-    session.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    session
+        .cookies
+        .iter()
+        .map(|(k, v)| {
+            let k_clean: String = k.chars().filter(|&c| !matches!(c, '\r' | '\n' | '\t')).collect();
+            let v_clean: String = v.chars().filter(|&c| !matches!(c, '\r' | '\n' | '\t')).collect();
+            format!("{k_clean}={v_clean}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn sha1_hex(s: &str) -> String {

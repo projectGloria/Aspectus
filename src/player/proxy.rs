@@ -7,7 +7,8 @@
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
@@ -52,6 +53,27 @@ struct Proxy {
     next: Mutex<u64>,
 }
 
+const MAX_PROXY_CONNS: usize = 64;
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+struct ConnGuard;
+impl ConnGuard {
+    fn acquire() -> Option<Self> {
+        let prev = ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_PROXY_CONNS {
+            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn proxy() -> Option<&'static Proxy> {
     static P: OnceLock<Option<Proxy>> = OnceLock::new();
     P.get_or_init(|| {
@@ -60,8 +82,13 @@ fn proxy() -> Option<&'static Proxy> {
         std::thread::Builder::new()
             .name("stream-proxy".into())
             .spawn(move || {
-                for conn in listener.incoming().flatten() {
+                for mut conn in listener.incoming().flatten() {
+                    let Some(guard) = ConnGuard::acquire() else {
+                        let _ = conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    };
                     std::thread::spawn(move || {
+                        let _guard = guard;
                         let _ = serve(conn);
                     });
                 }
@@ -97,6 +124,36 @@ fn strip_token<'a>(path: &'a str, token: &str) -> Option<&'a str> {
 const HLS: &str = "#hls";
 const PASS: &str = "#pass";
 
+fn sanitize_header_val(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n').collect()
+}
+
+pub(crate) fn is_googlevideo_url(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str() else { return false };
+    let host = host.to_ascii_lowercase();
+    host == "googlevideo.com" || host.ends_with(".googlevideo.com")
+}
+
+fn is_disallowed_host(u: &url::Url) -> bool {
+    let Some(host) = u.host_str() else { return true };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower == "0.0.0.0" {
+        return true;
+    }
+    let ip_str = lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => return v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => return v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00 == 0xfc00) || (v6.segments()[0] & 0xffc0 == 0xfe80),
+        }
+    }
+    false
+}
+
 fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str) -> u64 {
     let id = {
         let mut n = p.next.lock();
@@ -110,13 +167,13 @@ fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str) -> u64 {
         let min_keep = id.saturating_sub(10_000);
         s.retain(|k, _| *k >= min_keep);
     }
-    s.insert(id, Entry { url: url.to_string(), len, mime: mime.to_string(), added: std::time::Instant::now() });
+    s.insert(id, Entry { url: url.to_string(), len, mime: sanitize_header_val(mime), added: std::time::Instant::now() });
     id
 }
 
 /// Returns a local URL that serves `url` to mpv. Non-googlevideo URLs pass through.
 pub fn local_url(url: &str, len: Option<u64>, mime: &str) -> String {
-    if !url.contains("googlevideo.com") {
+    if !is_googlevideo_url(url) {
         return url.to_string();
     }
     let Some(p) = proxy() else { return url.to_string() };
@@ -369,11 +426,23 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
 }
 
 pub(super) fn playlist_url(base: &str, uri: &str) -> Option<String> {
-    if uri.starts_with("https://") || uri.starts_with("http://") {
-        return Some(uri.to_owned());
+    let resolved = if uri.starts_with("https://") || uri.starts_with("http://") {
+        url::Url::parse(uri).ok()?
+    } else {
+        url::Url::parse(base).ok()?.join(uri).ok()?
+    };
+    let allowed_scheme = if cfg!(test) {
+        matches!(resolved.scheme(), "https" | "http")
+    } else {
+        resolved.scheme() == "https"
+    };
+    if !allowed_scheme {
+        return None;
     }
-    let resolved = url::Url::parse(base).ok()?.join(uri).ok()?;
-    matches!(resolved.scheme(), "https" | "http").then(|| resolved.into())
+    if !cfg!(test) && is_disallowed_host(&resolved) {
+        return None;
+    }
+    Some(resolved.into())
 }
 
 fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool) -> std::io::Result<()> {
@@ -424,12 +493,12 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
 fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool) -> std::io::Result<()> {
     if matches!(range, None | Some((0, None))) && !head_only {
         if let Some((body, mime)) = take_opening(url) {
-            write!(conn, "HTTP/1.1 200 OK
-Content-Type: {mime}
-Content-Length: {}
-Connection: close
-
-", body.len())?;
+            let mime = sanitize_header_val(&mime);
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
             conn.write_all(&body)?;
             return conn.flush();
         }
@@ -437,14 +506,14 @@ Connection: close
     if let Some(media) = super::shorts_preload::cached(url) {
         let total = media.total;
         let (start, end) = range.unwrap_or((0, None));
-        let end = end.unwrap_or(total - 1).min(total - 1);
+        let end = end.unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1));
         if start <= end && end < media.bytes.len() as u64 {
             if range.is_some() {
                 write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\n")?;
             } else {
                 conn.write_all(b"HTTP/1.1 200 OK\r\n")?;
             }
-            write!(conn, "Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", media.mime, end - start + 1)?;
+            write!(conn, "Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sanitize_header_val(&media.mime), end - start + 1)?;
             if !head_only {
                 conn.write_all(&media.bytes[start as usize..=end as usize])?;
                 media.record_served(end - start + 1);
@@ -457,7 +526,7 @@ Connection: close
         return Ok(());
     };
     let status = r.status().as_u16();
-    let hdr = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let hdr = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(sanitize_header_val);
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
         if status == 206 { "Partial Content" } else { "OK" },
@@ -467,8 +536,9 @@ Connection: close
     let can_have_body = status >= 200 && status != 204 && status != 304;
     let chunked = length.is_none() && can_have_body;
     // where a resumed request has to end: YouTube refuses open-ended ranges
-    let (start, end) = range.unwrap_or((0, None));
-    let end = end.or_else(|| length.as_deref()?.parse::<u64>().ok().filter(|l| *l > 0).map(|l| start + l - 1));
+    let (req_start, end) = range.unwrap_or((0, None));
+    let stream_base = if status == 200 { 0 } else { req_start };
+    let end = end.or_else(|| length.as_deref()?.parse::<u64>().ok().filter(|l| *l > 0).map(|l| stream_base + l - 1));
     if let Some(l) = length {
         head.push_str(&format!("Content-Length: {l}\r\n"));
     } else if chunked {
@@ -504,12 +574,12 @@ Connection: close
                 if resumes > 5 {
                     return Err(e);
                 }
-                let Some(r) = open_pass(url, Some((start + sent, end))) else { return Err(e) };
+                let Some(r) = open_pass(url, Some((stream_base + sent, end))) else { return Err(e) };
                 let whole = r.status().as_u16() == 200;
                 body = r.into_body().into_reader();
                 if whole {
                     // the server ignored the range: skip what mpv already has
-                    let skip = start + sent;
+                    let skip = stream_base + sent;
                     if std::io::copy(&mut (&mut body).take(skip), &mut std::io::sink())? < skip {
                         return Err(e);
                     }
@@ -567,6 +637,12 @@ pub(super) fn agent() -> ureq::Agent {
             .timeout_recv_response(Some(std::time::Duration::from_secs(8)))
             .timeout_recv_body(Some(std::time::Duration::from_secs(30)))
     })
+    .unwrap_or_else(|_| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+    })
 }
 
 /// Learns the total size with a 1-byte request when the API didn't provide it.
@@ -586,21 +662,35 @@ fn fetch_range(url: &str, start: u64, end: u64) -> Result<ureq::http::Response<u
 
 fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     conn.set_nodelay(true).ok();
-    let mut reader = BufReader::new(conn.try_clone()?);
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+    let cloned = conn.try_clone()?;
+    let mut reader = BufReader::new(cloned.take(16 * 1024));
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    if reader.read_line(&mut request_line)? == 0 || !request_line.ends_with('\n') {
+        let _ = conn.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return Ok(());
+    }
     let mut range: Option<(u64, Option<u64>)> = None;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if !line.ends_with('\n') || header_count > 64 {
+            let _ = conn.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Ok(());
         }
         let lower = line.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("range:") {
             if let Some(spec) = v.trim().strip_prefix("bytes=") {
-                let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
-                if let Ok(a) = a.trim().parse::<u64>() {
-                    range = Some((a, b.trim().parse::<u64>().ok()));
+                if !spec.contains(',') {
+                    let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
+                    if let Ok(a) = a.trim().parse::<u64>() {
+                        range = Some((a, b.trim().parse::<u64>().ok()));
+                    }
                 }
             }
         }
@@ -717,8 +807,9 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             let status = resp.as_ref().ok().map(|r| r.status().as_u16());
             match resp {
                 Ok(r) if r.status().as_u16() == 206 || r.status().as_u16() == 200 => {
+                    let upstream_status = r.status().as_u16();
                     // Overlap the next request's setup with forwarding this body.
-                    if r.status().as_u16() == 206 && chunk_end < end {
+                    if upstream_status == 206 && chunk_end < end {
                         let start = chunk_end + 1;
                         let stop = chunk_end.saturating_add(CHUNK).min(end);
                         let url = url.clone();
@@ -726,8 +817,18 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                             .ok().map(|task| (start, task));
                     }
                     let mut body = r.into_body().into_reader();
+                    if upstream_status == 200 && pos > 0 {
+                        if std::io::copy(&mut (&mut body).take(pos), &mut std::io::sink())? < pos {
+                            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short 200 skip"));
+                        }
+                    }
                     loop {
-                        let n = match body.read(&mut buf) {
+                        let remaining = (end - pos + 1) as usize;
+                        if remaining == 0 {
+                            break;
+                        }
+                        let cap = buf.len().min(remaining);
+                        let n = match body.read(&mut buf[..cap]) {
                             Ok(n) => n,
                             Err(e) => {
                                 if crate::perf::on() {
@@ -789,12 +890,32 @@ enum Slot {
     Failed,
 }
 
-#[derive(Default)]
 struct Opening {
     /// bumps with every new video so late downloads of the previous one are dropped
     generation: u64,
     slots: HashMap<String, Slot>,
     bytes: usize,
+    created_at: Option<std::time::Instant>,
+}
+
+impl Default for Opening {
+    fn default() -> Self {
+        Self { generation: 0, slots: HashMap::new(), bytes: 0, created_at: None }
+    }
+}
+
+struct SlotFinishGuard {
+    generation: u64,
+    url: String,
+    done: bool,
+}
+
+impl Drop for SlotFinishGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            finish(self.generation, &self.url, None);
+        }
+    }
 }
 
 static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
@@ -810,18 +931,10 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
         o.generation += 1;
         o.slots.clear();
         o.bytes = 0;
+        o.created_at = Some(std::time::Instant::now());
         o.generation
     };
     OPENING_READY.notify_all();
-    // copies mpv never asked for (it seeked away, or the video was left) don't stay in memory
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        let mut o = OPENING.lock();
-        if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
-            o.slots.retain(|_, slot| matches!(slot, Slot::Pending));
-            o.bytes = 0;
-        }
-    });
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
     std::thread::spawn(move || {
@@ -834,7 +947,9 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
                 continue;
             }
             std::thread::spawn(move || {
+                let mut guard = SlotFinishGuard { generation, url: url.clone(), done: false };
                 let text = fetch_text(&url);
+                guard.done = true;
                 finish(generation, &url, text.as_ref().map(|t| (Arc::<[u8]>::from(t.as_bytes()), Arc::from("application/vnd.apple.mpegurl"))));
                 let Some(text) = text else { return };
                 // byte-range playlists share one file: leave those to mpv
@@ -846,7 +961,9 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
                         continue;
                     }
                     std::thread::spawn(move || {
+                        let mut guard = SlotFinishGuard { generation, url: media.clone(), done: false };
                         let body = fetch_bytes(&media);
+                        guard.done = true;
                         finish(generation, &media, body);
                     });
                 }
@@ -937,6 +1054,11 @@ fn take_opening(url: &str) -> Option<Body> {
     let mut o = OPENING.lock();
     loop {
         let state = o.as_mut()?;
+        if state.created_at.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(60)) {
+            state.slots.retain(|_, slot| matches!(slot, Slot::Pending));
+            state.bytes = 0;
+            state.created_at = None;
+        }
         match state.slots.get(url)? {
             Slot::Pending => {}
             Slot::Failed => return None,
@@ -1131,6 +1253,17 @@ mod live_proxy_tests {
     fn text(url: &str) -> String {
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
         agent.get(url).call().unwrap().body_mut().read_to_string().unwrap()
+    }
+
+    #[test]
+    fn validates_googlevideo_and_playlist_urls() {
+        assert!(super::is_googlevideo_url("https://rr1---sn-abc.googlevideo.com/videoplayback?id=1"));
+        assert!(!super::is_googlevideo_url("http://rr1---sn-abc.googlevideo.com/videoplayback"));
+        assert!(!super::is_googlevideo_url("https://evil.com/googlevideo.com"));
+        assert!(!super::is_googlevideo_url("https://googlevideo.com.evil.com/x"));
+        assert!(super::playlist_url("https://manifest.googlevideo.com/a/b", "file:///etc/passwd").is_none());
+        assert!(super::playlist_url("https://manifest.googlevideo.com/a/b", "javascript:alert(1)").is_none());
+        assert_eq!(super::sanitize_header_val("video/mp4\r\nX-Injected: 1"), "video/mp4X-Injected: 1");
     }
 
     /// A 4K video (VID overrides it): its segments are bigger than the socket

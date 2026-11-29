@@ -81,14 +81,22 @@ pub(crate) fn hide(window: &Window) -> bool {
     }
     // SAFETY: The subclass is installed on the same UI thread that owns the HWND.
     unsafe {
-        TASKBAR_CREATED.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
-        if !SetWindowSubclass(window, Some(window_message), 1, 0).as_bool() || !add_icon(window) {
+        let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if msg != 0 {
+            let _ = TASKBAR_CREATED.set(msg);
+        }
+        if !SetWindowSubclass(window, Some(window_message), 1, 0).as_bool() {
+            return false;
+        }
+        if !add_icon(window) {
+            let _ = RemoveWindowSubclass(window, Some(window_message), 1);
             return false;
         }
         HIDDEN.set(Some(window));
         if !ShowWindowAsync(window, SW_HIDE).as_bool() {
             HIDDEN.set(None);
             remove_icon(window);
+            let _ = RemoveWindowSubclass(window, Some(window_message), 1);
             return false;
         }
     }
@@ -137,6 +145,19 @@ extern "system" fn window_message(window: HWND, message: u32, wparam: WPARAM, lp
 }
 
 fn menu(window: HWND) -> i32 {
+    thread_local! {
+        static IN_MENU: Cell<bool> = const { Cell::new(false) };
+    }
+    if IN_MENU.with(|f| f.replace(true)) {
+        return 0;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_MENU.with(|f| f.set(false));
+        }
+    }
+    let _reset = Reset;
     // SAFETY: The menu is created, used and destroyed on the main HWND's owning thread.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
@@ -149,7 +170,9 @@ fn menu(window: HWND) -> i32 {
         let _ = GetCursorPos(&mut cursor);
         let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, cursor.x, cursor.y, None, window, None).0;
         let _ = DestroyMenu(menu);
-        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+        if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(window)).as_bool() {
+            let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+        }
         command
     }
 }

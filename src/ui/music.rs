@@ -109,10 +109,12 @@ struct Shown {
     looping: bool,
     muted: bool,
     can_next: bool,
+    rating: i8,
 }
 
 impl Shown {
     fn of(p: &Player, on: bool) -> Self {
+        let rating = p.video.as_ref().map(|v| crate::store::rating(&v.id)).unwrap_or(0);
         Shown {
             on,
             video: p.video.as_ref().map(|v| (v.id.clone(), v.title.clone(), v.channel_name.clone())),
@@ -122,6 +124,7 @@ impl Shown {
             looping: p.loop_video,
             muted: p.muted,
             can_next: p.queue_pos.is_some_and(|i| i + 1 < p.queue.len()) || p.autoplay_next.is_some(),
+            rating,
         }
     }
 }
@@ -266,11 +269,15 @@ impl Render for MusicBar {
                     .child(div().text_xs().text_color(p.text2).truncate().child(channel)),
             );
         // like / dislike, as on the watch page: kept here and sent to the signed-in account
-        let rating = crate::store::rating(&id);
+        let rating = self.shown.as_ref().map(|s| s.rating).unwrap_or(0);
         let rate = |button_id: &'static str, name: &'static str, value: i8| {
             let id = id.clone();
-            button(button_id, name, px(20.), if rating == value { p.accent } else { p.text2 }, cx).on_click(cx.listener(move |_, _, _, cx| {
-                crate::ui::pages::watch::set_rating(&id, if rating == value { 0 } else { value }, cx);
+            button(button_id, name, px(20.), if rating == value { p.accent } else { p.text2 }, cx).on_click(cx.listener(move |this, _, _, cx| {
+                let next = if rating == value { 0 } else { value };
+                crate::ui::pages::watch::set_rating(&id, next, cx);
+                if let Some(s) = &mut this.shown {
+                    s.rating = next;
+                }
                 cx.notify();
             }))
         };

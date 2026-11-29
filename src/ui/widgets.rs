@@ -591,8 +591,9 @@ pub fn comment_body(id: impl Into<SharedString>, c: &crate::api::types::Comment,
         })
         .when_some(c.image.clone(), |d, (url, ratio)| {
             // at most 200px tall and 240px wide, aspect kept
-            let h = (240.0 / ratio).min(200.0);
-            let w = h * ratio;
+            let safe_ratio = if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 };
+            let h = (240.0 / safe_ratio).min(200.0);
+            let w = h * safe_ratio;
             // the id gives the image the per-element state gpui keeps the
             // animation frame in; without one a GIF only ever shows its first frame
             d.child(img(SharedUri::from(url)).id(SharedString::from(format!("{id}-img"))).w(px(w)).h(px(h)).rounded_lg().object_fit(ObjectFit::Contain))

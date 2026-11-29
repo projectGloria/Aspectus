@@ -71,7 +71,7 @@ fn sign_in_url(user_code: &str) -> Url {
 fn state() -> &'static Mutex<Option<Stored>> {
     static S: std::sync::OnceLock<Mutex<Option<Stored>>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
-        let mut stored: Option<Stored> = crate::store::kv_get("auth").and_then(|s| serde_json::from_str(&s).ok());
+        let mut stored: Option<Stored> = crate::store::kv_get_secret("auth").and_then(|s| serde_json::from_str(&s).ok());
         if let Some(s) = stored.as_mut().filter(|s| s.history_key.is_none()) {
             s.history_key = Some(rand::random());
             persist(&stored);
@@ -82,8 +82,8 @@ fn state() -> &'static Mutex<Option<Stored>> {
 
 fn persist(s: &Option<Stored>) {
     match s {
-        Some(v) => crate::store::kv_set("auth", &serde_json::to_string(v).unwrap_or_default()),
-        None => crate::store::kv_set("auth", ""),
+        Some(v) => crate::store::kv_set_secret("auth", &serde_json::to_string(v).unwrap_or_default()),
+        None => crate::store::kv_set_secret("auth", ""),
     }
 }
 
@@ -226,18 +226,29 @@ fn access_token_for(cur: Stored) -> Option<String> {
     if cur.expires_at > crate::api::json::now() && !cur.access_token.is_empty() {
         return Some(cur.access_token);
     }
+    static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = REFRESH_LOCK.lock();
+    // Re-check under state() in case another thread just refreshed this session.
+    let latest = {
+        let s = state().lock();
+        let st = s.as_ref().filter(|st| Arc::ptr_eq(&st.session, &cur.session))?.clone();
+        if st.expires_at > crate::api::json::now() && !st.access_token.is_empty() {
+            return Some(st.access_token);
+        }
+        st
+    };
     let (status, v) = oauth_post(
         "https://www.youtube.com/o/oauth2/token",
         json!({
             "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
-            "refresh_token": cur.refresh_token, "grant_type": "refresh_token"
+            "refresh_token": latest.refresh_token, "grant_type": "refresh_token"
         }),
     )
     .ok()?;
     if let Some(tok) = v.get("access_token").and_then(Value::as_str) {
         let exp = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
         let mut s = state().lock();
-        let st = s.as_mut().filter(|st| Arc::ptr_eq(&st.session, &cur.session))?;
+        let st = s.as_mut().filter(|st| Arc::ptr_eq(&st.session, &latest.session))?;
         st.access_token = tok.to_string();
         st.expires_at = crate::api::json::now() + exp - 60;
         persist(&s);
@@ -246,9 +257,10 @@ fn access_token_for(cur: Stored) -> Option<String> {
     // the grant was revoked from the Google account page
     if status == 400 || status == 401 {
         let mut s = state().lock();
-        if s.as_ref().is_some_and(|st| Arc::ptr_eq(&st.session, &cur.session)) {
+        if s.as_ref().is_some_and(|st| Arc::ptr_eq(&st.session, &latest.session)) {
             *s = None;
             persist(&s);
+            crate::api::streams::clear_cache();
         }
     }
     None
@@ -374,34 +386,49 @@ fn fill_avatars(page: &mut Page) {
         (by_id, by_name)
     };
     if !by_id.is_empty() || !by_name.is_empty() {
-        let found: Vec<(String, String)> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for id in &by_id {
-                handles.push(s.spawn(move || {
-                    crate::api::innertube::channel_avatar(id).ok().flatten().map(|a| vec![(format!("id:{id}"), a)]).unwrap_or_default()
-                }));
-            }
-            for name in &by_name {
-                handles.push(s.spawn(move || match crate::api::innertube::channel_by_name(name) {
-                    Ok(Some((id, Some(a)))) => vec![(name_key(name), format!("{id}|{a}")), (format!("id:{id}"), a)],
-                    // remember misses too, so the same name isn't searched on every load
-                    Ok(_) => vec![(name_key(name), String::new())],
-                    Err(_) => vec![],
-                }));
-            }
-            handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
-        });
+        enum Lookup<'a> {
+            Id(&'a str),
+            Name(&'a str),
+        }
+        let tasks: Vec<Lookup<'_>> = by_id.iter().map(|s| Lookup::Id(s.as_str())).chain(by_name.iter().map(|s| Lookup::Name(s.as_str()))).collect();
+        let mut found: Vec<(String, String)> = Vec::new();
+        for chunk in tasks.chunks(6) {
+            let batch: Vec<(String, String)> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|task| {
+                        s.spawn(move || match *task {
+                            Lookup::Id(id) => crate::api::innertube::channel_avatar(id)
+                                .ok()
+                                .flatten()
+                                .map(|a| vec![(format!("id:{id}"), a)])
+                                .unwrap_or_default(),
+                            Lookup::Name(name) => match crate::api::innertube::channel_by_name(name) {
+                                Ok(Some((id, Some(a)))) => vec![(name_key(name), format!("{id}|{a}")), (format!("id:{id}"), a)],
+                                Ok(_) => vec![(name_key(name), String::new())],
+                                Err(_) => vec![],
+                            },
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+            });
+            found.extend(batch);
+        }
         if !found.is_empty() {
-            let mut c = cache.lock();
-            // kept across launches, so bounded
-            if c.len() > 5000 {
-                c.retain(|k, v| k.starts_with("id:") && !v.is_empty());
+            let serialized = {
+                let mut c = cache.lock();
+                // kept across launches, so bounded
                 if c.len() > 5000 {
-                    c.clear();
+                    c.retain(|k, v| k.starts_with("id:") && !v.is_empty());
+                    if c.len() > 5000 {
+                        c.clear();
+                    }
                 }
-            }
-            c.extend(found);
-            if let Ok(s) = serde_json::to_string(&*c) {
+                c.extend(found);
+                serde_json::to_string(&*c).ok()
+            };
+            if let Some(s) = serialized {
                 crate::store::kv_set("channel_avatar_cache", &s);
             }
         }
@@ -636,8 +663,14 @@ fn plan_account_switch(previous: Option<&AccountSubscriptions>, account: &str, c
 /// were new, and how many of a previously signed-in account's left the list
 /// (after an account switch, those go first).
 pub fn sync_subscriptions() -> Result<(usize, usize)> {
+    let session = session_identity();
     let key = account_key();
     let chans = subscribed_channels()?;
+    if let Some(ref sess) = session {
+        if !is_current_session(sess) {
+            return Ok((0, 0));
+        }
+    }
     let mut removed = 0;
     if let Some(key) = &key {
         let ids: Vec<String> = chans.iter().map(|c| c.id.clone()).collect();

@@ -28,12 +28,12 @@ impl NetworkAgent {
         &self,
         settings: &crate::store::Settings,
         configure: impl FnOnce(ConfigBuilder<AgentScope>) -> ConfigBuilder<AgentScope>,
-    ) -> ureq::Agent {
+    ) -> Result<ureq::Agent> {
         let mut cached = self.0.lock();
         if let Some(current) = cached.as_ref().filter(|current| {
             current.ipv4_only == settings.ipv4_only && current.proxy == settings.proxy
         }) {
-            return current.agent.clone();
+            return Ok(current.agent.clone());
         }
 
         let family = if settings.ipv4_only {
@@ -43,9 +43,8 @@ impl NetworkAgent {
         };
         let mut builder = configure(ureq::Agent::config_builder()).ip_family(family);
         if !settings.proxy.trim().is_empty() {
-            if let Ok(proxy) = ureq::Proxy::new(&settings.proxy) {
-                builder = builder.proxy(Some(proxy));
-            }
+            let proxy = ureq::Proxy::new(&settings.proxy).context("invalid proxy URL")?;
+            builder = builder.proxy(Some(proxy));
         }
         let agent = builder.build().new_agent();
         *cached = Some(CachedAgent {
@@ -53,11 +52,11 @@ impl NetworkAgent {
             proxy: settings.proxy.clone(),
             agent: agent.clone(),
         });
-        agent
+        Ok(agent)
     }
 }
 
-fn agent() -> ureq::Agent {
+fn agent() -> Result<ureq::Agent> {
     static AGENT: NetworkAgent = NetworkAgent::new();
     AGENT.get(&crate::store::settings_snapshot(), |builder| {
         builder
@@ -79,16 +78,16 @@ mod tests {
             ipv4_only: true,
             ..Settings::default()
         };
-        let initial = cache.get(&settings, |builder| builder);
+        let initial = cache.get(&settings, |builder| builder).unwrap();
         assert_eq!(initial.config().ip_family(), IpFamily::Ipv4Only);
 
         settings.ipv4_only = false;
-        let updated = cache.get(&settings, |builder| builder);
+        let updated = cache.get(&settings, |builder| builder).unwrap();
         assert_eq!(updated.config().ip_family(), IpFamily::Any);
         assert_eq!(initial.config().ip_family(), IpFamily::Ipv4Only);
 
         settings.ipv4_only = true;
-        let restored = cache.get(&settings, |builder| builder);
+        let restored = cache.get(&settings, |builder| builder).unwrap();
         assert_eq!(restored.config().ip_family(), IpFamily::Ipv4Only);
     }
 
@@ -161,7 +160,7 @@ mod tests {
 }
 
 pub fn get_bytes(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
-    let mut req = agent().get(url);
+    let mut req = agent()?.get(url);
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -186,7 +185,8 @@ pub fn get_text(url: &str) -> Result<String> {
 /// Playback tracking URLs carry account data. Do not forward their headers to
 /// redirects, and keep the reporter's network wait bounded.
 pub(super) fn tracking_status(url: &str, headers: &[(&str, &str)]) -> std::result::Result<u16, ureq::Error> {
-    let mut req = agent().get(url)
+    let ag = agent().map_err(|e| ureq::Error::Other(e.into()))?;
+    let mut req = ag.get(url)
         .config()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(2)))
@@ -204,14 +204,14 @@ pub fn get_json(url: &str) -> Result<Value> {
 
 /// Returns (status, json)
 pub fn get_json_status(url: &str) -> Result<(u16, Value)> {
-    let mut resp = agent().get(url).header("Accept", "application/json").call()?;
+    let mut resp = agent()?.get(url).header("Accept", "application/json").call()?;
     let status = resp.status().as_u16();
-    let text = resp.body_mut().read_to_string().unwrap_or_default();
+    let text = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_to_string()?;
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
 pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Value> {
-    let mut req = agent().post(url).header("Content-Type", "application/json");
+    let mut req = agent()?.post(url).header("Content-Type", "application/json");
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -232,11 +232,11 @@ pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Va
 
 /// POST returning the status code and JSON body even for error statuses.
 pub fn post_json_status(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<(u16, Value)> {
-    send_json_status(agent().post(url), body, headers)
+    send_json_status(agent()?.post(url), body, headers)
 }
 
 pub(super) fn post_session_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<(u16, Value)> {
-    let request = agent().post(url).config().max_redirects(0).build();
+    let request = agent()?.post(url).config().max_redirects(0).build();
     send_json_status(request, body, headers)
 }
 
@@ -262,7 +262,7 @@ pub fn download_to(
     mut progress: impl FnMut(u64, Option<u64>) -> bool,
 ) -> Result<()> {
     // A healthy transfer can take longer than a small API request.
-    let mut resp = agent()
+    let mut resp = agent()?
         .get(url)
         .config()
         .timeout_global(None)

@@ -44,16 +44,45 @@ pub fn prefetch(video_id: &str) {
 
 /// Prefetches after the pointer rests on a thumbnail for a moment.
 pub fn prefetch_on_hover(video_id: &str) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let id = video_id.to_string();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        if SEQ.load(Ordering::SeqCst) == seq {
-            prefetch(&id);
-        }
+    use parking_lot::{Condvar, Mutex};
+    use std::sync::OnceLock;
+    struct HoverState {
+        seq: u64,
+        video_id: String,
+    }
+    static HOVER: OnceLock<(Mutex<HoverState>, Condvar)> = OnceLock::new();
+    let (lock, cv) = HOVER.get_or_init(|| {
+        let pair = (
+            Mutex::new(HoverState { seq: 0, video_id: String::new() }),
+            Condvar::new(),
+        );
+        std::thread::Builder::new()
+            .name("hover-prefetch".into())
+            .spawn(move || {
+                let (lock, cv) = HOVER.get().unwrap();
+                let mut state = lock.lock();
+                loop {
+                    while state.video_id.is_empty() {
+                        cv.wait(&mut state);
+                    }
+                    let seq = state.seq;
+                    let id = state.video_id.clone();
+                    let timed_out = cv.wait_for(&mut state, std::time::Duration::from_millis(400)).timed_out();
+                    if timed_out && state.seq == seq && !state.video_id.is_empty() {
+                        state.video_id.clear();
+                        drop(state);
+                        prefetch(&id);
+                        state = lock.lock();
+                    }
+                }
+            })
+            .ok();
+        pair
     });
+    let mut state = lock.lock();
+    state.seq = state.seq.wrapping_add(1);
+    state.video_id = video_id.to_string();
+    cv.notify_one();
 }
 
 fn resolve(video_id: &str) -> Result<StreamInfo> {
@@ -100,7 +129,7 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
             let vision = visionos(video_id);
             if crate::perf::on() {
                 match &vision {
-                    Ok(i) => eprintln!("[streams] visionos ok in {:?}: {} variants, hls={:?}", t.elapsed(), i.video.len(), i.hls_url.as_deref().map(|u| &u[..u.len().min(80)])),
+                    Ok(i) => eprintln!("[streams] visionos ok in {:?}: {} variants, hls={:?}", t.elapsed(), i.video.len(), i.hls_url.as_deref().map(|u| u.chars().take(80).collect::<String>())),
                     Err(e) => eprintln!("[streams] visionos failed in {:?}: {e}", t.elapsed()),
                 }
             }
@@ -170,10 +199,11 @@ fn cache() -> &'static parking_lot::Mutex<Cache> {
 }
 
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
+const CACHE_MAX: usize = 128;
 
 fn cache_get(id: &str) -> Option<StreamInfo> {
     let c = cache().lock();
-    c.get(id).filter(|(_, t)| t.elapsed() < CACHE_TTL && !c.is_empty()).map(|(i, _)| i.clone())
+    c.get(id).filter(|(_, t)| t.elapsed() < CACHE_TTL).map(|(i, _)| i.clone())
 }
 
 fn cache_put(id: &str, info: &StreamInfo) {
@@ -182,6 +212,11 @@ fn cache_put(id: &str, info: &StreamInfo) {
     }
     let mut c = cache().lock();
     c.retain(|_, (_, t)| t.elapsed() < CACHE_TTL);
+    if c.len() >= CACHE_MAX {
+        if let Some(oldest_key) = c.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
+            c.remove(&oldest_key);
+        }
+    }
     c.insert(id.to_string(), (info.clone(), std::time::Instant::now()));
 }
 
@@ -326,10 +361,19 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     } else {
         // the kept visitor first, then fresh ones (each new request is a new visitor)
         let mut last = None;
-        for attempt in 0..5 {
-            let kept = IOS_VISITOR.lock().clone();
-            let vd = if attempt % 2 == 0 { kept.clone() } else { String::new() };
-            let r = call(&vd)?;
+        let kept = IOS_VISITOR.lock().clone();
+        let candidates = if kept.is_empty() {
+            vec![String::new(), String::new(), String::new()]
+        } else {
+            vec![kept.clone(), String::new(), String::new()]
+        };
+        for vd in candidates {
+            let Ok(r) = call(&vd) else {
+                if !vd.is_empty() {
+                    IOS_VISITOR.lock().clear();
+                }
+                continue;
+            };
             if has_hls(&r) {
                 if vd.is_empty() {
                     if let Some(v) = r.pointer("/responseContext/visitorData").and_then(Value::as_str) {
@@ -339,7 +383,7 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
                 last = Some(r);
                 break;
             }
-            if !kept.is_empty() && vd == kept && attempt >= 2 {
+            if !vd.is_empty() {
                 IOS_VISITOR.lock().clear();
             }
             last = Some(r);
@@ -586,7 +630,7 @@ fn tv(video_id: &str) -> Result<StreamInfo> {
 /// history is reported to.
 pub(crate) fn tv_player_response(video_id: &str, token: Option<&str>, sts: Option<u64>) -> Result<Value> {
     let s = crate::store::settings_snapshot();
-    let body = json!({
+    let mut body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
@@ -596,9 +640,11 @@ pub(crate) fn tv_player_response(video_id: &str, token: Option<&str>, sts: Optio
             "osName": "Tizen", "osVersion": "2.4.0",
             "userAgent": TV5_UA,
             "hl": s.language, "gl": s.region
-        }},
-        "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": sts } }
+        }}
     });
+    if let Some(sts) = sts {
+        body["playbackContext"] = json!({ "contentPlaybackContext": { "signatureTimestamp": sts } });
+    }
     let auth = token.map(|t| format!("Bearer {t}"));
     let mut headers = vec![
         ("User-Agent", TV5_UA),

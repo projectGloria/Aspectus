@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Snapshot = Arc<Result<Page, String>>;
-pub type Refresh = Shared<BoxFuture<'static, Snapshot>>;
+pub type Refresh = Shared<BoxFuture<'static, Arc<Result<(Page, Option<std::collections::HashMap<String, (f64, f64)>>), String>>>>;
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -69,7 +69,8 @@ fn refresh(cx: &mut App, protected_video: Option<String>, browsing: bool) -> Opt
             Some(revision) => account.sync(protected_video.as_deref(), include_older, revision),
             None => account.page(None),
         };
-        Arc::new(result.map_err(|error| error.to_string()))
+        let progress = result.as_ref().ok().map(|_| store::progress_map());
+        Arc::new(result.map(|s| (s, progress)).map_err(|error| error.to_string()))
     })
     .boxed()
     .shared();
@@ -99,9 +100,13 @@ fn refresh(cx: &mut App, protected_video: Option<String>, browsing: bool) -> Opt
                 && recording_revision == store::history_recording_revision()
                 && snapshot.is_ok();
             state.synced |= merged;
-            state.snapshot = Some(snapshot);
+            let (loaded_progress, page_res) = match &*snapshot {
+                Ok((s, p)) => (p.clone(), Ok(s.clone())),
+                Err(e) => (None, Err(e.clone())),
+            };
+            state.snapshot = Some(Arc::new(page_res));
             if merged {
-                let mut progress = store::progress_map();
+                let mut progress = loaded_progress.unwrap_or_default();
                 let p = player(cx).read(cx);
                 if !p.paused && !p.loading && p.time > 0.0 {
                     if let Some(video) = &p.video {

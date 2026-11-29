@@ -40,9 +40,9 @@ fn fetch_channel(sub: &Subscription, full: bool, shorts: bool, live: bool) -> Op
     if full {
         if let Ok(p) = innertube::channel(&sub.channel_id, Some(VIDEOS_TAB)) {
             ok = true;
-            // refresh name/avatar in subscription list
+            // refresh name/avatar in subscription list (only if still subscribed)
             if !p.info.name.is_empty() {
-                store::subscribe(&sub.channel_id, &p.info.name, p.info.avatar.as_deref());
+                store::update_subscription_meta(&sub.channel_id, &p.info.name, p.info.avatar.as_deref());
             }
             let rss_dates = None::<()>;
             let _ = rss_dates;

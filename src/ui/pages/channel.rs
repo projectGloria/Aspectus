@@ -105,6 +105,7 @@ impl ChannelPage {
         self.tab_items = Load::Loading;
         self.sort_chips.clear();
         self.continuation = None;
+        self.loading_more = false;
         self.serial += 1;
         let serial = self.serial;
         let id = self.id.clone();
@@ -137,6 +138,7 @@ impl ChannelPage {
         }
         self.tab_items = Load::Loading;
         self.continuation = None;
+        self.loading_more = false;
         self.serial += 1;
         let serial = self.serial;
         let info = self.data.ready().map(|d| d.info.clone());
@@ -177,6 +179,7 @@ impl ChannelPage {
         self.searching = Some(q.clone());
         self.tab_items = Load::Loading;
         self.continuation = None;
+        self.loading_more = false;
         self.serial += 1;
         let serial = self.serial;
         let id = self.id.clone();
@@ -205,10 +208,14 @@ impl ChannelPage {
             self.loading_more = false;
             return;
         };
+        let serial = self.serial;
         let info = self.data.ready().map(|d| d.info.clone());
         cx.spawn(async move |this, cx| {
             let res = blocking(move || innertube::browse_continue(&tok)).await;
             let _ = this.update(cx, |this, cx| {
+                if this.serial != serial {
+                    return;
+                }
                 this.loading_more = false;
                 match res {
                     Ok(mut p) => {
@@ -397,7 +404,15 @@ impl Render for ChannelPage {
                 let items: Vec<&Item> = items
                     .iter()
                     .filter(|i| match i {
-                        Item::Video(v) => !store::is_filtered(v, &s) || store::settings_snapshot().blocked_channels.iter().any(|(c, _)| Some(c) == v.channel_id.as_ref()),
+                        Item::Video(v) => {
+                            let is_this_channel = v.channel_id.as_deref() == Some(self.id.as_str());
+                            if is_this_channel && s.blocked_channels.iter().any(|(c, _)| c == &self.id) {
+                                // Visiting a blocked channel's own page still applies non-channel filters
+                                !(s.hide_shorts && v.is_short) && !(s.hide_live && v.is_live) && !s.hidden_videos.iter().any(|(id, _)| id == &v.id)
+                            } else {
+                                !store::is_filtered(v, &s)
+                            }
+                        }
                         _ => true,
                     })
                     .collect();

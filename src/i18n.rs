@@ -138,7 +138,10 @@ fn format_template(template: &str, args: &[&dyn Display]) -> String {
     let mut rest = template;
     while let Some((prefix, field_and_tail)) = rest.split_once('{') {
         let Some((field, tail)) = field_and_tail.split_once('}') else {
-            break;
+            message.push_str(prefix);
+            message.push('{');
+            rest = field_and_tail;
+            continue;
         };
         message.push_str(prefix);
         if let Some(value) = field

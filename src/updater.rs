@@ -99,7 +99,13 @@ fn pick_asset(assets: &[Value]) -> Option<Asset> {
         let url = a.get("browser_download_url")?.as_str()?;
         // only files of this project's releases, saved under a plain file name
         let plain = !name.is_empty() && !name.contains(['/', '\\', ':']) && !name.starts_with('.');
-        let ours = RELEASE_REPOS.iter().any(|repo| url.starts_with(&format!("https://github.com/{repo}/releases/download/")));
+        let parsed = url::Url::parse(url).ok()?;
+        let ours = parsed.scheme() == "https"
+            && parsed.host_str() == Some("github.com")
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && !parsed.path().contains("..")
+            && RELEASE_REPOS.iter().any(|repo| parsed.path().starts_with(&format!("/{repo}/releases/download/")));
         if !plain || !ours {
             return None;
         }
@@ -227,16 +233,23 @@ pub fn install(cx: &mut App) {
     };
     let Some(Asset { name, url, size, sha256 }) = rel.asset.clone().filter(|_| cfg!(windows)) else {
         // no installer for this platform: the release page has the downloads
-        let _ = open::that(&rel.page);
+        let is_ours = url::Url::parse(&rel.page).ok().is_some_and(|u| {
+            u.scheme() == "https"
+                && u.host_str() == Some("github.com")
+                && RELEASE_REPOS.iter().any(|repo| u.path().starts_with(&format!("/{repo}/releases")))
+        });
+        if is_ours {
+            let _ = open::that(&rel.page);
+        }
         return;
     };
     set_status(Status::Downloading(rel.clone(), 0.0), cx);
     let progress = std::sync::Arc::new(parking_lot::Mutex::new(0.0f32));
     let p2 = progress.clone();
-    let result: std::sync::Arc<parking_lot::Mutex<Option<Result<std::path::PathBuf>>>> = Default::default();
+    let result: std::sync::Arc<parking_lot::Mutex<Option<Result<(std::path::PathBuf, String)>>>> = Default::default();
     let r2 = result.clone();
     std::thread::spawn(move || {
-        let res = (|| -> Result<std::path::PathBuf> {
+        let res = (|| -> Result<(std::path::PathBuf, String)> {
             // the app's own folder, not a predictable path in a shared temp folder
             let dir = crate::store::data_dir().join("update");
             let _ = std::fs::remove_dir_all(&dir);
@@ -262,7 +275,7 @@ pub fn install(cx: &mut App) {
                 let _ = std::fs::remove_file(&path);
                 anyhow::bail!("the download doesn't match the release's checksum");
             }
-            Ok(path)
+            Ok((path, want))
         })();
         *r2.lock() = Some(res);
     });
@@ -277,7 +290,7 @@ pub fn install(cx: &mut App) {
             cx.update(|cx| set_status(Status::Downloading(rel2, p), cx));
         };
         cx.update(|cx| match res {
-            Ok(path) => run_installer(&path, rel, cx),
+            Ok((path, want)) => run_installer(&path, &want, rel, cx),
             Err(e) => {
                 set_status(Status::Available(rel), cx);
                 toast(cx, tf!("Update failed: {0}", e));
@@ -305,7 +318,13 @@ fn portable_dir(executable: &std::path::Path) -> Option<&std::path::Path> {
     (name.eq_ignore_ascii_case("aspectus.exe") && portable && dir.join("libmpv-2.dll").is_file()).then_some(dir)
 }
 
-fn run_installer(path: &std::path::Path, rel: Release, cx: &mut App) {
+fn run_installer(path: &std::path::Path, expected_sha256: &str, rel: Release, cx: &mut App) {
+    if file_sha256(path).ok().as_deref() != Some(expected_sha256) {
+        let _ = std::fs::remove_file(path);
+        set_status(Status::Available(rel), cx);
+        toast(cx, crate::i18n::t("Update verification failed"));
+        return;
+    }
     let executable = std::env::current_exe().ok();
     let mut command = installer_command(path, executable.as_deref());
     match command.spawn() {

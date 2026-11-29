@@ -16,13 +16,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-const EJS_RELEASE: &str = "https://github.com/yt-dlp/ejs/releases/latest/download";
-const LIB_SCRIPT: &str = "yt.solver.lib.min.js";
-const CORE_SCRIPT: &str = "yt.solver.core.min.js";
+const BUNDLED_LIB_SCRIPT: &str = include_str!("../../third_party/ejs/yt.solver.lib.min.js");
+const BUNDLED_CORE_SCRIPT: &str = include_str!("../../third_party/ejs/yt.solver.core.min.js");
 /// A solve takes an external runtime about a second; a wedged one is killed after this.
 const RUN_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long a downloaded solver script is used before looking for a newer release.
-const SCRIPT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// YouTube's current TV player script.
 pub struct Player {
@@ -33,9 +30,16 @@ pub struct Player {
 }
 
 static PLAYER: Mutex<Option<(Arc<Player>, Instant)>> = Mutex::new(None);
+static PLAYER_FETCH: Mutex<()> = Mutex::new(());
 
 /// The current player script, cached for an hour.
 pub fn player() -> Result<Arc<Player>> {
+    if let Some((p, t)) = PLAYER.lock().clone() {
+        if t.elapsed() < Duration::from_secs(3600) {
+            return Ok(p);
+        }
+    }
+    let _fetch_guard = PLAYER_FETCH.lock();
     if let Some((p, t)) = PLAYER.lock().clone() {
         if t.elapsed() < Duration::from_secs(3600) {
             return Ok(p);
@@ -212,45 +216,8 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// The solver's lib and core scripts.
-type Scripts = Arc<(String, String)>;
-
-static SCRIPTS: Mutex<Option<(Scripts, Instant)>> = Mutex::new(None);
-
-/// The solver's lib and core scripts: from the data directory when they are
-/// less than a week old, otherwise the latest release (the old copy is kept
-/// when the download fails).
-fn scripts() -> Result<Scripts> {
-    if let Some((s, t)) = SCRIPTS.lock().clone() {
-        if t.elapsed() < Duration::from_secs(24 * 3600) {
-            return Ok(s);
-        }
-    }
-    let dir = crate::store::data_dir().join("ejs");
-    let _ = std::fs::create_dir_all(&dir);
-    let load = |name: &str| -> Result<String> {
-        let path = dir.join(name);
-        let fresh = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age < SCRIPT_MAX_AGE);
-        if fresh {
-            if let Ok(s) = std::fs::read_to_string(&path) {
-                return Ok(s);
-            }
-        }
-        match http::get_text(&format!("{EJS_RELEASE}/{name}")) {
-            Ok(code) if code.contains("jsc") || code.len() > 1000 => {
-                let _ = std::fs::write(&path, &code);
-                Ok(code)
-            }
-            Ok(_) => Err(anyhow!("unexpected content for {name}")),
-            Err(e) => std::fs::read_to_string(&path).map_err(|_| e).context(format!("downloading {name}")),
-        }
-    };
-    let s = Arc::new((load(LIB_SCRIPT)?, load(CORE_SCRIPT)?));
-    *SCRIPTS.lock() = Some((s.clone(), Instant::now()));
-    Ok(s)
+fn scripts() -> Result<(&'static str, &'static str)> {
+    Ok((BUNDLED_LIB_SCRIPT, BUNDLED_CORE_SCRIPT))
 }
 
 #[derive(Default, Debug)]
@@ -292,7 +259,9 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
             }
         }
     }
+    todo_n.sort();
     todo_n.dedup();
+    todo_sig.sort();
     todo_sig.dedup();
     if todo_n.is_empty() && todo_sig.is_empty() {
         return Ok(out);
@@ -321,6 +290,12 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
     }
     let responses = v.get("responses").and_then(Value::as_array).ok_or_else(|| anyhow!("solver: no responses"))?;
     let mut cache = solved_cache().lock();
+    if cache.len() > 2000 {
+        cache.retain(|(pid, _, _), _| pid == &player.id);
+        if cache.len() > 2000 {
+            cache.clear();
+        }
+    }
     for (req, resp) in requests.iter().zip(responses) {
         let is_sig = req["type"] == "sig";
         if resp.get("type").and_then(Value::as_str) == Some("error") {
@@ -362,6 +337,13 @@ fn run(rt: &Runtime, program: String) -> Result<String> {
         }
         Kind::Embedded => unreachable!(),
     }
+    cmd.env_clear();
+    #[cfg(windows)]
+    for var in ["SYSTEMROOT", "WINDIR", "PATH", "PATHEXT"] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     crate::api::streams::hide_window(&mut cmd);
     let mut child = cmd.spawn().with_context(|| format!("starting {}", rt.describe()))?;
@@ -381,6 +363,9 @@ fn run(rt: &Runtime, program: String) -> Result<String> {
         if started.elapsed() > RUN_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = writer.join();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
             return Err(anyhow!("{} did not finish in {:?}", rt.describe(), RUN_TIMEOUT));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -411,6 +396,9 @@ fn run_embedded(program: String) -> Result<String> {
     let worker = std::thread::Builder::new().name("quickjs".into()).stack_size(64 << 20).spawn(move || -> Result<String> {
         let rt = Runtime::new().context("QuickJS runtime")?;
         rt.set_max_stack_size(48 << 20);
+        rt.set_memory_limit(256 << 20);
+        let started = Instant::now();
+        rt.set_interrupt_handler(Some(Box::new(move || started.elapsed() > RUN_TIMEOUT)));
         let ctx = Context::full(&rt).context("QuickJS context")?;
         ctx.with(|ctx| {
             let logged = std::rc::Rc::new(std::cell::RefCell::new(String::new()));

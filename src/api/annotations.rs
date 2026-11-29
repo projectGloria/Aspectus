@@ -263,6 +263,12 @@ fn url_time(url: &str) -> Option<f64> {
     Some(total)
 }
 
+fn is_safe_web_url(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
 fn action_for(url: &str, video_id: &str) -> Option<Action> {
     let url = url.trim();
     if url.is_empty() {
@@ -275,19 +281,26 @@ fn action_for(url: &str, video_id: &str) -> Option<Action> {
     } else {
         url.to_string()
     };
+    let parsed = url::Url::parse(&url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
     // YouTube's redirect links wrap the real address in q=
-    if url.contains("youtube.com/redirect") {
-        if let Some(q) = url.split(['?', '&']).find_map(|kv| kv.strip_prefix("q=")) {
-            return Some(Action::Web(http::urldecode(q)));
+    if (host == "youtube.com" || host.ends_with(".youtube.com")) && parsed.path() == "/redirect" {
+        if let Some((_, q)) = parsed.query_pairs().find(|(k, _)| k == "q") {
+            let target = q.into_owned();
+            return is_safe_web_url(&target).then_some(Action::Web(target));
         }
     }
-    let host = url.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("").to_lowercase();
     let youtube = host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com");
     if !youtube {
         return Some(Action::Web(url));
     }
-    let target = url.split(['?', '&', '#']).find_map(|kv| kv.strip_prefix("v="));
-    if target == Some(video_id) || (target.is_none() && url.contains(&format!("youtu.be/{video_id}"))) {
+    let target = parsed.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned());
+    if target.as_deref() == Some(video_id)
+        || (target.is_none() && host == "youtu.be" && parsed.path().trim_start_matches('/') == video_id)
+    {
         return Some(Action::Seek(url_time(&url).unwrap_or(0.0)));
     }
     Some(Action::YouTube(url))
@@ -468,6 +481,15 @@ Thanks</TEXT>
         assert_eq!(parse_time("20:00.800"), Some(1200.8));
         assert_eq!(parse_time("never"), None);
         assert_eq!(url_time("https://x/watch?v=a#t=40m"), Some(2400.0));
+    }
+
+    #[test]
+    fn rejects_unsafe_action_schemes() {
+        assert!(action_for("file:///C:/Windows/System32/calc.exe", "abc").is_none());
+        assert!(action_for("javascript:alert(1)", "abc").is_none());
+        assert!(action_for("ms-msdt:/id PCWDiagnostic", "abc").is_none());
+        assert!(action_for("https://www.youtube.com/redirect?q=file%3A%2F%2F%2FC%3A%2Fevil", "abc").is_none());
+        assert!(matches!(action_for("https://www.youtube.com/redirect?q=https%3A%2F%2Fexample.com", "abc"), Some(Action::Web(u)) if u == "https://example.com"));
     }
 
     #[test]

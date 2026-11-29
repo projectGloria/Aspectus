@@ -7,11 +7,12 @@ use crate::ui::*;
 
 pub struct DownloadsPage {
     scroll: ScrollHandle,
+    ytdlp_available: bool,
 }
 
 impl DownloadsPage {
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        Self { scroll: ScrollHandle::new() }
+        Self { scroll: ScrollHandle::new(), ytdlp_available: crate::api::streams::ytdlp_path().is_some() }
     }
 }
 
@@ -20,7 +21,7 @@ impl Render for DownloadsPage {
         let p = pal(cx);
         let jobs = cx.default_global::<Downloads>().jobs.lock().clone();
         let dir = store::settings_snapshot().download_dir.clone();
-        let ytdlp = crate::api::streams::ytdlp_path().is_some();
+        let ytdlp = self.ytdlp_available;
         let radius = rems(0.5 * thumbnail_corner_scale());
         let mut list = div().flex().flex_col().gap_3();
         for j in jobs.iter().rev() {
