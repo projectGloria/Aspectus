@@ -104,7 +104,7 @@ jobs:
           # zip: the app and libmpv, to run without installing
           $name = "Aspectus-$version-windows-x64"
           New-Item -ItemType Directory -Force "dist/$name" | Out-Null
-          Copy-Item target/release/aspectus.exe, third_party/mpv/libmpv-2.dll, README.md "dist/$name/"
+          Copy-Item target/release/Aspectus.exe, third_party/mpv/libmpv-2.dll, README.md "dist/$name/"
           New-Item -ItemType File -Path "dist/$name/aspectus.portable" | Out-Null
           New-Item -ItemType Directory -Force "dist/$name/vulkan" | Out-Null
           Copy-Item third_party/vulkan/vulkan-1.dll, third_party/vulkan/LICENSE.txt "dist/$name/vulkan/"

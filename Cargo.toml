@@ -58,3 +58,7 @@ embed-resource = "3"
 # needs visual glyph ordering. See vendor/gpui-pre-windows/PATCHES.md.
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
+[[bin]]
+name = "Aspectus"
+path = "src/main.rs"
