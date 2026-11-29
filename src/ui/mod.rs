@@ -120,16 +120,17 @@ pub fn icon(name: &str) -> Svg {
 pub fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = T> {
     use parking_lot::{Condvar, Mutex};
     use std::collections::VecDeque;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
     type Job = Box<dyn FnOnce() + Send>;
-    static POOL: OnceLock<(Mutex<VecDeque<Job>>, Condvar)> = OnceLock::new();
-    let (queue, cv) = POOL.get_or_init(|| {
-        let pair = (Mutex::new(VecDeque::<Job>::new()), Condvar::new());
+    static POOL: OnceLock<Arc<(Mutex<VecDeque<Job>>, Condvar)>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(VecDeque::<Job>::new()), Condvar::new()));
         for i in 0..16 {
+            let worker_pair = pair.clone();
             std::thread::Builder::new()
                 .name(format!("ui-worker-{i}"))
                 .spawn(move || {
-                    let (queue, cv) = POOL.get().unwrap();
+                    let (queue, cv) = &*worker_pair;
                     loop {
                         let job = {
                             let mut q = queue.lock();
@@ -145,6 +146,7 @@ pub fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> im
         }
         pair
     });
+    let (queue, cv) = &**pool;
     let (tx, rx) = futures::channel::oneshot::channel();
     queue.lock().push_back(Box::new(move || {
         let _ = tx.send(f());
@@ -466,4 +468,13 @@ pub fn wordmark(cx: &App) -> Div {
         .font_weight(FontWeight::BOLD)
         .child(div().text_color(p.text).child("Aspect"))
         .child(div().text_color(p.accent).child("us"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn blocking_pool_runs_jobs() {
+        let out = futures::executor::block_on(super::blocking(|| 42));
+        assert_eq!(out, 42);
+    }
 }

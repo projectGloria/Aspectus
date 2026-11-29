@@ -45,21 +45,22 @@ pub fn prefetch(video_id: &str) {
 /// Prefetches after the pointer rests on a thumbnail for a moment.
 pub fn prefetch_on_hover(video_id: &str) {
     use parking_lot::{Condvar, Mutex};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
     struct HoverState {
         seq: u64,
         video_id: String,
     }
-    static HOVER: OnceLock<(Mutex<HoverState>, Condvar)> = OnceLock::new();
-    let (lock, cv) = HOVER.get_or_init(|| {
-        let pair = (
+    static HOVER: OnceLock<Arc<(Mutex<HoverState>, Condvar)>> = OnceLock::new();
+    let hover = HOVER.get_or_init(|| {
+        let pair = Arc::new((
             Mutex::new(HoverState { seq: 0, video_id: String::new() }),
             Condvar::new(),
-        );
+        ));
+        let worker_pair = pair.clone();
         std::thread::Builder::new()
             .name("hover-prefetch".into())
             .spawn(move || {
-                let (lock, cv) = HOVER.get().unwrap();
+                let (lock, cv) = &*worker_pair;
                 let mut state = lock.lock();
                 loop {
                     while state.video_id.is_empty() {
@@ -79,6 +80,7 @@ pub fn prefetch_on_hover(video_id: &str) {
             .ok();
         pair
     });
+    let (lock, cv) = &**hover;
     let mut state = lock.lock();
     state.seq = state.seq.wrapping_add(1);
     state.video_id = video_id.to_string();
