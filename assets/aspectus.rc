@@ -1,1 +1,28 @@
-1 ICON "aspectus.ico"
+// Template filled in by build.rs: @ICON@, @VERSION_NUMBERS@ and @VERSION@ come from Cargo.
+1 ICON "@ICON@"
+
+1 VERSIONINFO
+FILEVERSION @VERSION_NUMBERS@
+PRODUCTVERSION @VERSION_NUMBERS@
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "projectGloria"
+      VALUE "FileDescription", "Aspectus"
+      VALUE "FileVersion", "@VERSION@"
+      VALUE "InternalName", "Aspectus"
+      VALUE "LegalCopyright", "projectGloria"
+      VALUE "OriginalFilename", "Aspectus.exe"
+      VALUE "ProductName", "Aspectus"
+      VALUE "ProductVersion", "@VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
