@@ -1,0 +1,8 @@
+id = "Aspectus"
+name = "Aspectus"
+version = "1.0.0"
+main_exe = "Aspectus.exe"
+icon = "assets/aspectus.ico"
+accent = "#FF6B00"
+description = "A fast, lightweight native YouTube desktop client for Windows in Rust + GPUI + libmpv"
+data_folders = ['%APPDATA%\Aspectus']
