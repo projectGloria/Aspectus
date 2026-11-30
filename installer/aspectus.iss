@@ -1,9 +1,9 @@
 ; Aspectus installer (Inno Setup 6)
-; Build:  ISCC.exe /DAppVersion=0.1.0 installer\aspectus.iss
+; Build:  ISCC.exe /DAppVersion=1.0.0 installer\aspectus.iss
 ; Needs a release build in target\release and libmpv-2.dll in third_party\mpv.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "1.0.0"
 #endif
 #define AppName "Aspectus"
 #define AppExe "aspectus.exe"
