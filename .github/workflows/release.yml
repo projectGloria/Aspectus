@@ -59,21 +59,64 @@ jobs:
 
       - name: Run Rust tests
         shell: pwsh
-        run: cargo test --locked
+        run: cargo test --release --locked
 
       - name: Build release binary
         shell: pwsh
         run: cargo build --release --locked
 
+      # libmpv from shinchiro's mpv builds, pinned and checked against its SHA-256
+      - name: Get libmpv
+        shell: pwsh
+        env:
+          MPV_URL: https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
+          MPV_SHA256: 273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452
+        run: |
+          Invoke-WebRequest -Uri $env:MPV_URL -OutFile mpv.7z
+          $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MPV_SHA256) { throw "libmpv archive checksum mismatch: $hash" }
+          New-Item -ItemType Directory -Force third_party/mpv | Out-Null
+          7z e -y mpv.7z libmpv-2.dll -othird_party/mpv | Out-Null
+          Get-Item third_party/mpv/libmpv-2.dll
+
+      # libmpv links against vulkan-1.dll; ship the Khronos loader for PCs without a Vulkan driver
+      - name: Build the Vulkan loader
+        shell: pwsh
+        env:
+          VULKAN_LOADER_TAG: v1.3.296
+        run: |
+          git clone --quiet --depth 1 --branch $env:VULKAN_LOADER_TAG https://github.com/KhronosGroup/Vulkan-Loader.git vulkan-loader
+          cmake -S vulkan-loader -B vulkan-loader/build -A x64 -D UPDATE_DEPS=ON -D BUILD_TESTS=OFF -D CMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build vulkan-loader/build --config Release --target vulkan
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan loader build failed" }
+          New-Item -ItemType Directory -Force third_party/vulkan | Out-Null
+          $dll = Get-ChildItem -Recurse vulkan-loader/build -Filter vulkan-1.dll | Select-Object -First 1
+          Copy-Item $dll.FullName third_party/vulkan/vulkan-1.dll
+          Copy-Item vulkan-loader/LICENSE.txt third_party/vulkan/LICENSE.txt
+
+      - name: Check libmpv loads with the bundled Vulkan loader
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Native -Name K32 -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string p);'
+          $v = [Native.K32]::LoadLibraryW((Resolve-Path third_party/vulkan/vulkan-1.dll).Path)
+          if ($v -eq [IntPtr]::Zero) { throw "vulkan-1.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          $m = [Native.K32]::LoadLibraryW((Resolve-Path third_party/mpv/libmpv-2.dll).Path)
+          if ($m -eq [IntPtr]::Zero) { throw "libmpv-2.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          "libmpv and the Vulkan loader load"
+
       - name: Stage application payload
         shell: pwsh
         run: |
-           = "Stop"
+          $ErrorActionPreference = "Stop"
           if (Test-Path stage) { Remove-Item -Recurse -Force stage }
-          New-Item -ItemType Directory -Path stage | Out-Null
-           = "target\release\Aspectus.exe"
-          if (-not (Test-Path )) { throw "Built binary not found: " }
-          Copy-Item  "stage\Aspectus.exe"
+          New-Item -ItemType Directory -Path stage/vulkan | Out-Null
+          $exe = "target/release/Aspectus.exe"
+          if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
+          Copy-Item $exe, third_party/mpv/libmpv-2.dll stage/
+          Copy-Item third_party/vulkan/vulkan-1.dll, third_party/vulkan/LICENSE.txt stage/vulkan/
+          Copy-Item LICENSE stage/LICENSE.txt
+          Get-ChildItem -Recurse stage
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
