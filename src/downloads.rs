@@ -42,6 +42,27 @@ pub struct Downloads {
 
 impl Global for Downloads {}
 
+type DownloadWork = Box<dyn FnOnce() + Send>;
+
+fn enqueue_download(work: impl FnOnce() + Send + 'static) -> bool {
+    use std::sync::{OnceLock, mpsc};
+    static QUEUE: OnceLock<mpsc::Sender<DownloadWork>> = OnceLock::new();
+    let sender = QUEUE.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<DownloadWork>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..3 {
+            let receiver = receiver.clone();
+            let _ = std::thread::Builder::new().name(format!("download-{index}")).spawn(move || loop {
+                let job = receiver.lock().recv();
+                let Ok(job) = job else { break };
+                job();
+            });
+        }
+        sender
+    });
+    sender.send(Box::new(work)).is_ok()
+}
+
 pub const TRANSCRIPTS: &[(&str, &str)] = &[("txt", "Transcript (.txt)"), ("srt", "Subtitles (.srt)")];
 
 pub const FORMATS: &[(&str, &str)] = &[
@@ -189,29 +210,20 @@ pub(crate) fn start_with_track(video: VideoItem, format: Option<String>, track: 
             }
         }).detach();
     }
-    std::thread::spawn(move || {
+    let queued = enqueue_download(move || {
         let update = |f: &dyn Fn(&mut Job)| {
             if let Some(j) = jobs2.lock().iter_mut().find(|j| j.id == jid) {
                 f(j);
             }
         };
-        // at most 3 downloads at a time; the rest wait their turn
-        loop {
+        {
+            let mut list = jobs2.lock();
+            let Some(job) = list.iter_mut().find(|job| job.id == jid) else { return };
             if cancel.load(Ordering::SeqCst) {
-                update(&|j| j.status = JobStatus::Cancelled);
+                job.status = JobStatus::Cancelled;
                 return;
             }
-            {
-                let mut list = jobs2.lock();
-                let running = list.iter().filter(|j| j.status == JobStatus::Running).count();
-                if running < 3 {
-                    if let Some(j) = list.iter_mut().find(|j| j.id == jid) {
-                        j.status = JobStatus::Running;
-                    }
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            job.status = JobStatus::Running;
         }
         let res = run_job(&job, track.as_ref(), &cancel, &|p, detail| {
             update(&|j| {
@@ -235,6 +247,11 @@ pub(crate) fn start_with_track(video: VideoItem, format: Option<String>, track: 
             Err(e) => update(&|j| j.status = JobStatus::Failed(e.to_string())),
         }
     });
+    if !queued {
+        if let Some(job) = jobs.lock().iter_mut().find(|job| job.id == jid) {
+            job.status = JobStatus::Failed(translate("Could not start the download worker").to_string());
+        }
+    }
     ensure_ticking(cx);
 }
 
@@ -248,7 +265,6 @@ fn ensure_ticking(cx: &mut App) {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
             let active = cx
                 .update(|cx| {
-                    cx.refresh_windows();
                     let d = cx.default_global::<Downloads>();
                     let active = d.jobs.lock().iter().any(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running));
                     if !active {
@@ -517,8 +533,11 @@ fn native_download(job: &Job, dir: &std::path::Path, name: Option<&str>, cancel:
 }
 
 pub fn cancel(id: u64, cx: &mut App) {
-    if let Some(j) = cx.default_global::<Downloads>().jobs.lock().iter().find(|j| j.id == id) {
+    if let Some(j) = cx.default_global::<Downloads>().jobs.lock().iter_mut().find(|j| j.id == id) {
         j.cancel.store(true, Ordering::SeqCst);
+        if j.status == JobStatus::Queued {
+            j.status = JobStatus::Cancelled;
+        }
     }
 }
 

@@ -16,5 +16,7 @@ right-to-left text (Arabic, Hebrew, ...) needs visual glyph ordering.
 
 The Windows event handler also translates native touchscreen pans into pixel scroll events. It keeps the pan attached to the control where the gesture started.
 
+The Direct3D atlas retains a bounded pool of retired color textures. This lets a video frame reuse the allocation behind an empty atlas slot and releases the pool on device loss.
+
 Every change is marked with "Stream Tube patch". Drop this folder and the
-`[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text and touchscreen scrolling.
+`[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text, touchscreen scrolling, and color atlas texture reuse.

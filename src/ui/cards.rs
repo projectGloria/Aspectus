@@ -134,7 +134,24 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         // sddefault/hqdefault) wins over the size, the image ends up taller than
         // the card and shows top-aligned with the bottom cut off
         // overflow_hidden clips to a rectangle, so the image rounds its own corners
-        .child(img(SharedString::from(url)).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover))
+        // The thumbnail already has a fixed size. Lay out its image only when
+        // it intersects the scroll viewport, so offscreen cards cannot evict
+        // visible thumbnails from the image cache.
+        .child(canvas(
+            move |bounds, window, cx| {
+                if !bounds.intersects(&window.content_mask().bounds) {
+                    return None;
+                }
+                let mut image = img(SharedString::from(url)).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover).into_any_element();
+                image.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), window, cx);
+                Some(image)
+            },
+            |_, image, window, cx| {
+                if let Some(mut image) = image {
+                    image.paint(window, cx);
+                }
+            },
+        ).size_full())
         .child(crate::player::preview::slot_marker(&v.id, cx))
         .children(badge(v, cx))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
@@ -411,7 +428,7 @@ fn middle_click_tab(route: Route) -> impl Fn(&ClickEvent, &mut Window, &mut App)
 fn prefetch_hover(id: &str) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     let id = id.to_string();
     move |hovered, _, cx| {
-        if *hovered {
+        if *hovered && store::settings_snapshot().hover_prefetch {
             crate::api::streams::prefetch_on_hover(&id);
         }
         crate::player::preview::hover(&id, *hovered, cx);

@@ -7,17 +7,24 @@ use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 pub struct ChannelPage {
     id: String,
     data: Load<ChannelPage0>,
     tab: usize,
-    tab_items: Load<Vec<Item>>,
+    tab_items: Load<Arc<Vec<Item>>>,
     /// Latest / Popular / Oldest over the grid, like youtube.com
     sort_chips: Vec<crate::api::types::SortChip>,
     continuation: Option<String>,
+    consumed_tokens: HashSet<String>,
     loading_more: bool,
-    scroll: ScrollHandle,
+    scroll: ListState,
+    grid_geometry: (Pixels, usize),
+    grid_count: usize,
+    grid_source: Option<(Arc<Vec<Item>>, Arc<store::Settings>)>,
+    visible_items: Arc<Vec<usize>>,
     search: Entity<InputState>,
     searching: Option<String>,
     serial: u64,
@@ -54,8 +61,13 @@ impl ChannelPage {
             tab_items: Load::Loading,
             sort_chips: Vec::new(),
             continuation: None,
+            consumed_tokens: HashSet::new(),
             loading_more: false,
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(1, ListAlignment::Top, px(320.)),
+            grid_geometry: (px(0.), 0),
+            grid_count: 1,
+            grid_source: None,
+            visible_items: Arc::default(),
             search,
             searching: None,
             serial: 0,
@@ -81,7 +93,7 @@ impl ChannelPage {
                             .filter(|t| !(store::settings_snapshot().hide_shorts && t.kind == "shorts"))
                             .collect();
                         this.tab = tabs.iter().position(|t| t.kind == "videos").unwrap_or(0);
-                        this.tab_items = Load::Ready(cp.page.items);
+                        this.tab_items = Load::Ready(Arc::new(cp.page.items));
                         this.continuation = cp.page.continuation;
                         this.sort_chips = cp.sort_chips;
                         if store::is_subscribed(&cp.info.id) {
@@ -103,8 +115,10 @@ impl ChannelPage {
         self.tab = idx;
         self.searching = None;
         self.tab_items = Load::Loading;
+        self.scroll.scroll_to(ListOffset::default());
         self.sort_chips.clear();
         self.continuation = None;
+        self.consumed_tokens.clear();
         self.loading_more = false;
         self.serial += 1;
         let serial = self.serial;
@@ -117,7 +131,7 @@ impl ChannelPage {
                 }
                 match res {
                     Ok(cp) => {
-                        this.tab_items = Load::Ready(cp.page.items);
+                        this.tab_items = Load::Ready(Arc::new(cp.page.items));
                         this.continuation = cp.page.continuation;
                         this.sort_chips = cp.sort_chips;
                     }
@@ -137,7 +151,9 @@ impl ChannelPage {
             c.selected = i == idx;
         }
         self.tab_items = Load::Loading;
+        self.scroll.scroll_to(ListOffset::default());
         self.continuation = None;
+        self.consumed_tokens.clear();
         self.loading_more = false;
         self.serial += 1;
         let serial = self.serial;
@@ -163,7 +179,7 @@ impl ChannelPage {
                                 }
                             }
                         }
-                        this.tab_items = Load::Ready(p.items);
+                        this.tab_items = Load::Ready(Arc::new(p.items));
                         this.continuation = p.continuation;
                     }
                     Err(e) => this.tab_items = Load::Error(e.to_string()),
@@ -178,7 +194,9 @@ impl ChannelPage {
     fn search_channel(&mut self, q: String, cx: &mut Context<Self>) {
         self.searching = Some(q.clone());
         self.tab_items = Load::Loading;
+        self.scroll.scroll_to(ListOffset::default());
         self.continuation = None;
+        self.consumed_tokens.clear();
         self.loading_more = false;
         self.serial += 1;
         let serial = self.serial;
@@ -191,7 +209,7 @@ impl ChannelPage {
                 }
                 match res {
                     Ok(p) => {
-                        this.tab_items = Load::Ready(p.items);
+                        this.tab_items = Load::Ready(Arc::new(p.items));
                         this.continuation = p.continuation;
                     }
                     Err(e) => this.tab_items = Load::Error(e.to_string()),
@@ -204,10 +222,11 @@ impl ChannelPage {
     }
 
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        let Some(tok) = self.continuation.clone() else {
+        let Some(tok) = self.continuation.take() else {
             self.loading_more = false;
             return;
         };
+        self.consumed_tokens.insert(tok.clone());
         let serial = self.serial;
         let info = self.data.ready().map(|d| d.info.clone());
         cx.spawn(async move |this, cx| {
@@ -226,13 +245,15 @@ impl ChannelPage {
                                         v.channel_name = info.name.clone();
                                     }
                                     v.channel_id.get_or_insert(info.id.clone());
+                                    if v.channel_avatar.is_none() {
+                                        v.channel_avatar = info.avatar.clone();
+                                    }
                                 }
                             }
                         }
                         if let Some(items) = this.tab_items.ready_mut() {
-                            items.extend(p.items);
+                            this.continuation = append_channel_page(Arc::make_mut(items), p, &this.consumed_tokens);
                         }
-                        this.continuation = p.continuation;
                     }
                     Err(_) => this.continuation = None,
                 }
@@ -243,18 +264,55 @@ impl ChannelPage {
     }
 }
 
-impl Render for ChannelPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        localize_placeholder(&self.search, "Search channel", window, cx);
-        let p = pal(cx);
-        let has_more = self.continuation.is_some();
-        maybe_load_more(&self.scroll, &mut self.loading_more, has_more, cx, |this, cx| this.load_more(cx));
-        let width = content_width(cx).min(px(1284.));
-        let d = match &self.data {
-            Load::Loading => return page_scroll("ch-scroll", &self.scroll).child(spinner(cx)).into_any_element(),
-            Load::Error(e) => return page_scroll("ch-scroll", &self.scroll).child(error_state(e, cx)).into_any_element(),
-            Load::Ready(d) => d.clone(),
+fn append_channel_page(items: &mut Vec<Item>, mut page: Page, consumed_tokens: &HashSet<String>) -> Option<String> {
+    fn item_key(item: &Item) -> (std::mem::Discriminant<Item>, &str) {
+        let id = match item {
+            Item::Video(v) => v.playlist_id.as_deref().unwrap_or(&v.id),
+            Item::Channel(c) => &c.id,
+            Item::Playlist(p) => &p.id,
         };
+        (std::mem::discriminant(item), id)
+    }
+
+    let mut seen: HashSet<_> = items.iter().map(item_key).collect();
+    // Keep the first occurrence of each item, including overlaps between pages.
+    let mut keep = page.items.iter().map(|item| seen.insert(item_key(item))).collect::<Vec<_>>().into_iter();
+    page.items.retain(|_| keep.next() == Some(true));
+    if page.items.is_empty() {
+        return None;
+    }
+    items.extend(page.items);
+    page.continuation.filter(|token| !token.is_empty() && !consumed_tokens.contains(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn channel_pagination_keeps_new_items_and_stops_on_repeated_tokens() {
+        let video = |id: &str| Item::Video(VideoItem { id: id.into(), ..Default::default() });
+        let mut items = vec![video("first")];
+        let consumed = HashSet::from(["first-cursor".into(), "current-cursor".into()]);
+        let page = Page {
+            items: vec![video("first"), video("second"), video("second")],
+            continuation: Some("first-cursor".into()),
+        };
+        assert_eq!(append_channel_page(&mut items, page, &consumed), None);
+        assert_eq!(items, vec![video("first"), video("second")]);
+
+        let page = Page { items: vec![video("third")], continuation: Some("new-cursor".into()) };
+        assert_eq!(append_channel_page(&mut items, page, &consumed).as_deref(), Some("new-cursor"));
+
+        let page = Page { items: vec![video("third")], continuation: Some("unused-cursor".into()) };
+        assert_eq!(append_channel_page(&mut items, page, &consumed), None);
+        assert_eq!(items, vec![video("first"), video("second"), video("third")]);
+    }
+}
+
+impl ChannelPage {
+    fn render_header(&self, d: &ChannelPage0, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
         let s = store::settings_snapshot();
         let subscribed = store::is_subscribed(&d.info.id);
         let blocked = s.blocked_channels.iter().any(|(i, _)| *i == d.info.id);
@@ -396,56 +454,124 @@ impl Render for ChannelPage {
                 .child(icon("search").size_4().text_color(p.text2))
                 .child(Input::new(&self.search).appearance(false).cleanable(true)),
         );
-        let tab_kind = d.tabs.get(self.tab).map(|t| t.kind.clone()).unwrap_or_default();
-        let body: AnyElement = match &self.tab_items {
-            Load::Loading => spinner(cx).into_any_element(),
-            Load::Error(e) => error_state(e, cx).into_any_element(),
-            Load::Ready(items) => {
-                let items: Vec<&Item> = items
-                    .iter()
-                    .filter(|i| match i {
-                        Item::Video(v) => {
-                            let is_this_channel = v.channel_id.as_deref() == Some(self.id.as_str());
-                            if is_this_channel && s.blocked_channels.iter().any(|(c, _)| c == &self.id) {
-                                // Visiting a blocked channel's own page still applies non-channel filters
-                                !(s.hide_shorts && v.is_short) && !(s.hide_live && v.is_live) && !s.hidden_videos.iter().any(|(id, _)| id == &v.id)
-                            } else {
-                                !store::is_filtered(v, &s)
-                            }
-                        }
-                        _ => true,
-                    })
-                    .collect();
-                if items.is_empty() {
-                    empty_state("video-off", "This channel has no content here", "", cx).into_any_element()
-                } else if tab_kind == "shorts" && self.searching.is_none() {
-                    let (_, w) = grid_columns(width, 200.0, window.rem_size());
-                    grid(items.iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
-                } else {
-                    let (_, w) = grid_columns(width, 280.0, window.rem_size());
-                    let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
-                    if self.loading_more {
-                        col = col.child(spinner(cx));
-                    }
-                    col.into_any_element()
-                }
-            }
+        div().w(width).flex().flex_col().gap_4().pt_4().pb_4().child(header).child(tabs)
+            .when(self.searching.is_none() && !self.sort_chips.is_empty(), |d| {
+                d.child(div().flex().gap_3().children(self.sort_chips.iter().enumerate().map(|(i, chip_data)| {
+                    chip(SharedString::from(format!("ch-sort-{i}")), chip_data.title.clone(), chip_data.selected, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_sort(i, cx)))
+                })))
+            }).into_any_element()
+    }
+
+    fn sync_visible_items(&mut self, shorts: bool) {
+        let Some(items) = self.tab_items.ready() else {
+            self.grid_source = None;
+            self.visible_items = Arc::default();
+            return;
         };
-        page_scroll("ch-scroll", &self.scroll)
-            .child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .px_6()
-                    .pt_4()
-                    .pb_24()
-                    .child(div().w(width).flex().flex_col().gap_4().child(header).child(tabs).when(self.searching.is_none() && !self.sort_chips.is_empty(), |d| {
-                        d.child(div().flex().gap_3().children(self.sort_chips.iter().enumerate().map(|(i, c)| {
-                            chip(SharedString::from(format!("ch-sort-{i}")), c.title.clone(), c.selected, cx)
-                                .on_click(cx.listener(move |this, _, _, cx| this.select_sort(i, cx)))
-                        })))
-                    }).child(body)),
-            )
-            .into_any_element()
+        let settings = store::settings_snapshot();
+        if self.grid_source.as_ref().is_some_and(|(source, prefs)| Arc::ptr_eq(source, items) && Arc::ptr_eq(prefs, &settings)) {
+            return;
+        }
+        let blocked = settings.blocked_channels.iter().any(|(id, _)| id == &self.id);
+        self.visible_items = Arc::new(items.iter().enumerate().filter_map(|(index, item)| {
+            let shown = match item {
+                Item::Video(video) if blocked && video.channel_id.as_deref() == Some(self.id.as_str()) => {
+                    !(settings.hide_shorts && video.is_short)
+                        && !(settings.hide_live && video.is_live)
+                        && !settings.hidden_videos.iter().any(|(id, _)| id == &video.id)
+                }
+                Item::Video(video) => !store::is_filtered(video, &settings),
+                _ => !shorts,
+            };
+            shown.then_some(index)
+        }).collect());
+        self.grid_source = Some((items.clone(), settings));
+    }
+}
+
+impl Render for ChannelPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        localize_placeholder(&self.search, "Search channel", window, cx);
+        let width = content_width(cx).min(px(1284.));
+        let details = match &self.data {
+            Load::Loading => return spinner(cx).into_any_element(),
+            Load::Error(error) => return error_state(error, cx).into_any_element(),
+            Load::Ready(details) => details.clone(),
+        };
+        let tab_kind = details.tabs.get(self.tab).map(|t| t.kind.as_str()).unwrap_or_default();
+        let shorts = tab_kind == "shorts" && self.searching.is_none();
+        let show_channel = tab_kind == "featured" || self.searching.is_some();
+        self.sync_visible_items(shorts);
+        let (columns, card_width) = grid_columns(width, if shorts { 200. } else { 280. }, window.rem_size());
+        let row_count = self.visible_items.len().div_ceil(columns);
+        let count = row_count + 2;
+        let geometry = (width, columns);
+        let resized = self.grid_geometry != geometry;
+        let previous_count = self.grid_count;
+        if previous_count != count {
+            let shared = previous_count.min(count).saturating_sub(1);
+            self.scroll.splice(shared..previous_count, count - shared);
+            self.grid_count = count;
+        }
+        if resized {
+            self.grid_geometry = geometry;
+            self.scroll.remeasure();
+        } else {
+            self.scroll.remeasure_items(0..1);
+        }
+        if resized || previous_count != count {
+            let scroll = self.scroll.clone();
+            let entity = cx.entity_id();
+            let estimate = card_width * if shorts { 16. / 9. } else { 9. / 16. } + px(110.);
+            window.on_next_frame(move |_, cx| {
+                scroll.with_uniform_item_height(estimate);
+                cx.notify(entity);
+            });
+        } else {
+            let serial = self.serial;
+            maybe_load_more(&self.scroll, &mut self.loading_more, self.continuation.is_some(), cx, move |page, cx| {
+                if page.serial == serial {
+                    page.load_more(cx);
+                }
+            });
+        }
+        let items = self.tab_items.ready().cloned();
+        let visible = self.visible_items.clone();
+        let page = cx.entity().downgrade();
+        let status = match &self.tab_items {
+            Load::Loading => Load::Loading,
+            Load::Error(error) => Load::Error(error.clone()),
+            Load::Ready(_) => Load::Ready(()),
+        };
+        let loading = self.loading_more;
+        let scroll = self.scroll.clone();
+        let content = list(scroll.clone(), move |index, _, cx| {
+            let row = if index == 0 {
+                page.update(cx, |page, cx| page.render_header(&details, width, cx))
+                    .unwrap_or_else(|_| div().into_any_element())
+            } else if index <= row_count {
+                let start = (index - 1) * columns;
+                let cards = visible[start..(start + columns).min(visible.len())].iter().map(|&index| {
+                    let item = &items.as_ref().unwrap()[index];
+                    if shorts {
+                        shorts_card(item.as_video().unwrap(), card_width, cx)
+                    } else {
+                        grid_item(item, card_width, show_channel, cx)
+                    }
+                }).collect();
+                grid(cards, width).flex_nowrap().pb(grid_row_gap()).into_any_element()
+            } else {
+                div().pb_24().child(match &status {
+                    Load::Loading => spinner(cx).into_any_element(),
+                    Load::Error(error) => error_state(error, cx).into_any_element(),
+                    Load::Ready(()) if loading => spinner(cx).into_any_element(),
+                    Load::Ready(()) if row_count == 0 => empty_state("video-off", "This channel has no content here", "", cx).into_any_element(),
+                    Load::Ready(()) => div().into_any_element(),
+                }).into_any_element()
+            };
+            div().flex().justify_center().px_6().child(div().w(width).child(row)).into_any_element()
+        }).absolute().inset_0();
+        scroll_viewport("ch-scroll", &scroll, content, window, cx).into_any_element()
     }
 }

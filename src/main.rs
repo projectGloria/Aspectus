@@ -81,6 +81,7 @@ pub(crate) fn flush_watch_history(cx: &mut App) {
     }
     cx.set_global(WatchHistoryFlushed);
     player::controller::player(cx).update(cx, |p, _| p.finish_playback_history());
+    store::flush_history_progress();
     // The network worker does not depend on the UI thread. GPUI only allows
     // 200 ms for async quit handlers, so wait here with a bounded exit delay.
     if let Some(pending) = api::web::pending_reports() {
@@ -115,9 +116,13 @@ fn main() {
     if links::forward_to_running(&arg) {
         return;
     }
-    store::init();
+    let _ = store::settings_snapshot();
+    std::thread::spawn(|| {
+        store::init();
+        perf::mark("store ready");
+    });
     api::web::sweep_cookie_files();
-    perf::mark("store");
+    perf::mark("settings ready");
     let incoming = links::listen();
     perf::mark("links");
     gpui_kit::application()

@@ -1,5 +1,6 @@
 use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -21,10 +22,12 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    idle_polychrome: VecDeque<DirectXAtlasTexture>,
 }
 
 struct DirectXAtlasTexture {
     id: AtlasTextureId,
+    size: Size<DevicePixels>,
     bytes_per_pixel: u32,
     allocator: BucketedAtlasAllocator,
     texture: ID3D11Texture2D,
@@ -40,6 +43,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            idle_polychrome: Default::default(),
         })))
     }
 
@@ -68,6 +72,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.idle_polychrome.clear();
         });
     }
 }
@@ -123,6 +128,9 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
+                if id.kind == AtlasTextureKind::Polychrome {
+                    self.recycle_polychrome(texture);
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -131,6 +139,24 @@ impl AtlasBackend for DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTextures {
+    // Stream Tube patch: video-sized tiles can occupy an entire atlas texture.
+    // Reuse the native allocation once the last tile retires. Otherwise decoding
+    // a sequence of unique frames keeps making the driver allocate GPU textures.
+    fn recycle_polychrome(&mut self, texture: DirectXAtlasTexture) {
+        const MAX_IDLE_BYTES: usize = 24 * 1024 * 1024;
+        const MAX_IDLE_TEXTURES: usize = 3;
+        let bytes = texture.byte_size();
+        if bytes > MAX_IDLE_BYTES {
+            return;
+        }
+        while self.idle_polychrome.len() >= MAX_IDLE_TEXTURES
+            || self.idle_polychrome.iter().map(DirectXAtlasTexture::byte_size).sum::<usize>() + bytes > MAX_IDLE_BYTES
+        {
+            self.idle_polychrome.pop_front();
+        }
+        self.idle_polychrome.push_back(texture);
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -172,6 +198,13 @@ impl DirectXAtlasTextures {
             height: DevicePixels(16384),
         };
         let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        if kind == AtlasTextureKind::Polychrome {
+            if let Some(position) = self.idle_polychrome.iter().position(|texture| texture.size == size) {
+                let mut texture = self.idle_polychrome.remove(position)?;
+                texture.allocator.clear();
+                return Some(Self::install_texture(&mut self.polychrome_textures, texture));
+            }
+        }
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -222,7 +255,6 @@ impl DirectXAtlasTextures {
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
         };
-        let index = texture_list.free_list.pop();
         let view = unsafe {
             let mut view = None;
             self.device
@@ -232,22 +264,31 @@ impl DirectXAtlasTextures {
         };
         let atlas_texture = DirectXAtlasTexture {
             id: AtlasTextureId {
-                index: index.unwrap_or(texture_list.textures.len()) as u32,
+                index: 0,
                 kind,
             },
+            size,
             bytes_per_pixel,
             allocator: etagere::BucketedAtlasAllocator::new(device_size_to_etagere(size)),
             texture,
             view,
             live_atlas_keys: 0,
         };
-        if let Some(ix) = index {
-            texture_list.textures[ix] = Some(atlas_texture);
-            texture_list.textures.get_mut(ix).unwrap().as_mut()
+        Some(Self::install_texture(texture_list, atlas_texture))
+    }
+
+    fn install_texture(
+        list: &mut AtlasTextureList<DirectXAtlasTexture>,
+        mut texture: DirectXAtlasTexture,
+    ) -> &mut DirectXAtlasTexture {
+        let index = list.free_list.pop().unwrap_or(list.textures.len());
+        texture.id.index = index as u32;
+        if index == list.textures.len() {
+            list.textures.push(Some(texture));
         } else {
-            texture_list.textures.push(Some(atlas_texture));
-            texture_list.textures.last_mut().unwrap().as_mut()
+            list.textures[index] = Some(texture);
         }
+        list.textures[index].as_mut().unwrap()
     }
 
     fn texture(&self, id: AtlasTextureId) -> Option<&DirectXAtlasTexture> {
@@ -261,6 +302,10 @@ impl DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTexture {
+    fn byte_size(&self) -> usize {
+        self.size.width.0 as usize * self.size.height.0 as usize * self.bytes_per_pixel as usize
+    }
+
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
         let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
         let tile = AtlasTile {

@@ -36,10 +36,22 @@ pub fn prefetch(video_id: &str) {
     if cache_get(video_id).is_some() {
         return;
     }
-    let id = video_id.to_string();
-    std::thread::spawn(move || {
-        let _ = get_streams(&id);
+    use std::sync::{Arc, OnceLock, mpsc};
+    static QUEUE: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();
+    let sender = QUEUE.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<String>(8);
+        let receiver = Arc::new(parking_lot::Mutex::new(receiver));
+        for index in 0..2 {
+            let receiver = receiver.clone();
+            let _ = std::thread::Builder::new().name(format!("stream-prefetch-{index}")).spawn(move || loop {
+                let request = receiver.lock().recv();
+                let Ok(id) = request else { break };
+                let _ = get_streams(&id);
+            });
+        }
+        sender
     });
+    let _ = sender.try_send(video_id.to_owned());
 }
 
 /// Prefetches after the pointer rests on a thumbnail for a moment.

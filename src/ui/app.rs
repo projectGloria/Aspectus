@@ -550,7 +550,7 @@ struct Tab {
     forward: Vec<(Route, AnyView)>,
     /// the queue and position of the video this tab was playing when it was
     /// left, so coming back resumes it with its queue (one player is shared)
-    playback: Option<(String, Vec<crate::api::types::VideoItem>, Option<usize>, f64)>,
+    playback: Option<(String, Arc<Vec<VideoItem>>, Option<usize>, f64)>,
     pinned: bool,
     player: Option<Entity<Player>>,
     last_active: std::time::Instant,
@@ -784,6 +784,7 @@ pub struct AppView {
     history_suggestions: Vec<String>,
     show_suggestions: bool,
     suggestion_serial: u64,
+    suggestion_task: Option<Task<()>>,
     sel_suggestion: Option<usize>,
     mini_view: Entity<PlayerView>,
     /// The player bar in music mode
@@ -847,44 +848,50 @@ impl AppView {
         cx.set_global(UiState { sidebar_open: true, ..Default::default() });
         cx.set_global(OpenMenu::default());
         crate::downloads::load_history(cx);
-        cx.set_global(crate::ui::cards::Watched(store::progress_map()));
+        cx.set_global(crate::ui::cards::Watched::default());
+        cx.spawn(async move |_, cx| {
+            loop {
+                let (generation, progress) = blocking(|| (store::history_generation(), store::progress_map())).await;
+                let applied = cx.update(|cx| {
+                    if generation != store::history_generation() {
+                        return false;
+                    }
+                    let watched = &mut cx.default_global::<crate::ui::cards::Watched>().0;
+                    let changed = progress.keys().any(|id| !watched.contains_key(id));
+                    for (id, position) in progress {
+                        watched.entry(id).or_insert(position);
+                    }
+                    if changed {
+                        refresh_all_pages(cx);
+                    }
+                    true
+                });
+                if applied {
+                    break;
+                }
+            }
+        }).detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search or paste a YouTube link")));
         let dialog_input = cx.new(|cx| InputState::new(window, cx));
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&search, window, |this: &mut Self, state, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => {
-                let q = if let Some(i) = this.sel_suggestion {
-                    this.all_suggestions().get(i).cloned().unwrap_or_default()
-                } else {
-                    state.read(cx).value().to_string()
-                };
+                let q = state.read(cx).value().to_string();
                 this.submit_search(q, window, cx);
             }
-            InputEvent::Change => {
-                this.sel_suggestion = None;
+            InputEvent::Change | InputEvent::Focus => {
                 let q = state.read(cx).value().to_string();
                 this.update_suggestions(q, cx);
             }
-            InputEvent::Focus => {
-                this.show_suggestions = true;
-                this.suggestion_serial += 1;
-                let q = state.read(cx).value().to_string();
-                this.update_suggestions(q, cx);
+            InputEvent::Blur => this.dismiss_suggestions(cx),
+        }));
+        let app = cx.entity().downgrade();
+        subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
+            let key = shortcut_key(&ev.keystroke.key);
+            if ev.keystroke.modifiers.number_of_modifiers() != 0 || !matches!(key, "up" | "down" | "escape") {
+                return;
             }
-            InputEvent::Blur => {
-                // delay so clicks on suggestions register
-                let serial = this.suggestion_serial;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-                    let _ = this.update(cx, |a, cx| {
-                        if a.suggestion_serial == serial {
-                            a.show_suggestions = false;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }
+            let _ = app.update(cx, |this, cx| this.on_suggestion_key(key, window, cx));
         }));
         subs.push(cx.subscribe_in(&dialog_input, window, |this: &mut Self, state, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
@@ -1056,6 +1063,7 @@ impl AppView {
             history_suggestions: Vec::new(),
             show_suggestions: false,
             suggestion_serial: 0,
+            suggestion_task: None,
             sel_suggestion: None,
             mini_view,
             music_bar,
@@ -1685,7 +1693,7 @@ impl AppView {
             if let (Route::Watch { id, start, .. }, Some((vid, queue, pos, time))) = (&mut self.route, next.playback) {
                 if *id == vid {
                     if queue.iter().any(|v| v.id == vid) {
-                        player(cx).update(cx, |p, _| p.replace_queue(queue, pos));
+                        player(cx).update(cx, |p, _| p.replace_queue(Arc::unwrap_or_clone(queue), pos));
                     }
                     if time > 1.0 {
                         *start = Some(time);
@@ -2026,30 +2034,75 @@ impl AppView {
 
     fn update_suggestions(&mut self, q: String, cx: &mut Context<Self>) {
         self.show_suggestions = true;
-        self.history_suggestions = store::search_history(&q, if q.is_empty() { 10 } else { 4 });
+        self.sel_suggestion = None;
+        self.suggestion_task = None;
+        self.suggestions.clear();
+        self.history_suggestions.clear();
         self.suggestion_serial += 1;
         let serial = self.suggestion_serial;
-        if q.trim().is_empty() || q.contains("youtu") {
-            self.suggestions.clear();
-            cx.notify();
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
-            let still = this.update(cx, |a, _| a.suggestion_serial == serial).unwrap_or(false);
-            if !still {
+        self.suggestion_task = Some(cx.spawn(async move |this, cx| {
+            let prefix = q.clone();
+            let history = blocking(move || store::search_history(&prefix, if prefix.is_empty() { 10 } else { 4 })).await;
+            let applied = this.update(cx, |app, cx| {
+                if app.suggestion_serial != serial {
+                    return false;
+                }
+                app.history_suggestions = history;
+                cx.notify();
+                true
+            }).unwrap_or(false);
+            if !applied || q.trim().is_empty() || q.contains("youtu") {
                 return;
             }
-            let res = blocking(move || innertube::suggestions(&q).unwrap_or_default()).await;
-            let _ = this.update(cx, |a, cx| {
-                if a.suggestion_serial == serial {
-                    a.suggestions = res;
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            let res = blocking_speculative(move || innertube::suggestions(&q).unwrap_or_default()).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.suggestion_serial == serial {
+                    app.suggestions = res;
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
         cx.notify();
+    }
+
+    fn dismiss_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.suggestion_task = None;
+        self.suggestion_serial += 1;
+        self.show_suggestions = false;
+        self.sel_suggestion = None;
+        cx.notify();
+    }
+
+    fn select_suggestion(&mut self, index: usize, suggestion: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.sel_suggestion = Some(index);
+        // set_value leaves the caret at the end without emitting Change, so the
+        // current dropdown stays available until the user edits the text.
+        self.search.update(cx, |input, cx| input.set_value(suggestion, window, cx));
+        cx.notify();
+    }
+
+    fn on_suggestion_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_suggestions || !self.search.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let suggestions = self.all_suggestions();
+        let n = suggestions.len();
+        if n == 0 {
+            return;
+        }
+        if key == "escape" {
+            self.dismiss_suggestions(cx);
+        } else {
+            let index = match (self.sel_suggestion, key) {
+                (None, "down") => 0,
+                (None, _) => n - 1,
+                (Some(i), "down") => (i + 1) % n,
+                (Some(i), _) => (i + n - 1) % n,
+            };
+            self.select_suggestion(index, suggestions[index].clone(), window, cx);
+        }
+        cx.stop_propagation();
     }
 
     fn submit_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2057,8 +2110,7 @@ impl AppView {
         if q.is_empty() {
             return;
         }
-        self.show_suggestions = false;
-        self.sel_suggestion = None;
+        self.dismiss_suggestions(cx);
         self.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
         window.focus(&self.focus, cx);
         // Direct links
@@ -2464,9 +2516,8 @@ impl AppView {
                 return;
             }
             if search_focused {
-                self.show_suggestions = false;
+                self.dismiss_suggestions(cx);
                 window.focus(&self.focus, cx);
-                cx.notify();
                 return;
             }
             if !dialog_focused && !self.history.is_empty() {
@@ -2476,18 +2527,6 @@ impl AppView {
             }
         }
         if search_focused || dialog_focused {
-            if search_focused && (k == "down" || k == "up") {
-                let n = self.all_suggestions().len();
-                if n > 0 {
-                    self.sel_suggestion = Some(match (self.sel_suggestion, k) {
-                        (None, "down") => 0,
-                        (None, _) => n - 1,
-                        (Some(i), "down") => (i + 1) % n,
-                        (Some(i), _) => (i + n - 1) % n,
-                    });
-                    cx.notify();
-                }
-            }
             return;
         }
         if m.alt && k == "left" {
@@ -2774,7 +2813,7 @@ impl AppView {
                             deferred(
                                 div()
                                     .id("suggestions")
-                                    .when(cfg!(target_os = "linux"), |d| d.occlude())
+                                    .occlude()
                                     .absolute()
                                     .top(px(44.))
                                     .left_0()
@@ -2787,7 +2826,8 @@ impl AppView {
                                     .shadow_lg()
                                     .children(suggestions.into_iter().enumerate().map(|(i, s)| {
                                         let is_hist = hist.contains(&s);
-                                        let s2 = s.clone();
+                                        let hover_text = s.clone();
+                                        let query = s.clone();
                                         let s3 = s.clone();
                                         div()
                                             .id(SharedString::from(format!("sug-{i}")))
@@ -2798,7 +2838,11 @@ impl AppView {
                                             .py_1p5()
                                             .cursor_pointer()
                                             .when(sel == Some(i), |d| d.bg(p.hover))
-                                            .hover(move |st| st.bg(p.hover))
+                                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                                                if ev.pressed_button.is_none() && this.sel_suggestion != Some(i) {
+                                                    this.select_suggestion(i, hover_text.clone(), window, cx);
+                                                }
+                                            }))
                                             .child(icon(if is_hist { "history" } else { "search" }).size_4().text_color(p.text2))
                                             .child(div().flex_1().text_color(p.text).font_weight(FontWeight::MEDIUM).child(s))
                                             .when(is_hist, |d| {
@@ -2817,7 +2861,9 @@ impl AppView {
                                                 )
                                             })
                                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                                                this.submit_search(s2.clone(), window, cx);
+                                                cx.stop_propagation();
+                                                window.prevent_default();
+                                                this.submit_search(query.clone(), window, cx);
                                             }))
                                     })),
                             )

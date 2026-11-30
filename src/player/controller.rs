@@ -86,7 +86,7 @@ pub struct Player {
     pub sb_prompt: Option<Segment>,
     muted_by_sb: bool,
     pub caption: Option<usize>,
-    pub queue: Vec<VideoItem>,
+    pub queue: Arc<Vec<VideoItem>>,
     pub queue_pos: Option<usize>,
     pub(crate) autoplay_next: Option<VideoItem>,
     /// Videos played before the current one in this session, newest last,
@@ -96,7 +96,7 @@ pub struct Player {
     going_back: Option<String>,
     queue_serial: u64,
     queue_shuffle: bool,
-    queue_scroll_y: Option<(u64, Pixels)>,
+    queue_scroll_y: Option<(u64, ListOffset)>,
     pub chapters: Vec<Chapter>,
     pub heatmap: Vec<(f64, f64, f32)>,
     /// archived annotations of the current video
@@ -167,17 +167,17 @@ const PLAYED_BEFORE_LIMIT: usize = 50;
 pub fn enqueue(v: VideoItem, cx: &mut App) {
     player(cx).update(cx, |p, cx| {
         if p.video.is_none() {
-            p.queue.push(v.clone());
+            Arc::make_mut(&mut p.queue).push(v.clone());
             p.queue_pos = Some(p.queue.len() - 1);
             p.play(v, None, cx);
         } else {
             if p.queue.is_empty() {
                 if let Some(cur) = p.video.clone() {
-                    p.queue.push(cur);
+                    Arc::make_mut(&mut p.queue).push(cur);
                     p.queue_pos = Some(0);
                 }
             }
-            p.queue.push(v);
+            Arc::make_mut(&mut p.queue).push(v);
         }
         cx.notify();
     });
@@ -240,7 +240,7 @@ impl Player {
             sb_prompt: None,
             muted_by_sb: false,
             caption: None,
-            queue: Vec::new(),
+            queue: Arc::default(),
             queue_pos: None,
             autoplay_next: None,
             played_before: Vec::new(),
@@ -339,12 +339,8 @@ impl Player {
         }
     }
 
-    fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
-        if let Some(m) = &self.mpv {
-            return Some(m.clone());
-        }
+    fn create_mpv(&self) -> impl Future<Output = (Result<Arc<Mpv>, anyhow::Error>, futures::channel::mpsc::UnboundedReceiver<MpvEvent>)> + use<> {
         let s = store::settings_snapshot();
-        let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
         let vol = format!("{}", s.volume.round());
         let ua = crate::api::http::BROWSER_UA;
         let hw = if s.hwdec { "auto-copy" } else { "no" };
@@ -393,15 +389,6 @@ impl Player {
         let proxy = s.proxy.clone();
         let mut opts_owned: Vec<(String, String)> = opts.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         // Embedded libmpv can have no default cache directory.
-        let cache_dir = store::data_dir().join("playback-cache");
-        let cache_dir = match std::fs::create_dir_all(&cache_dir) {
-            Ok(()) => cache_dir,
-            Err(e) => {
-                eprintln!("[player] Could not create playback cache directory: {e}");
-                std::env::temp_dir()
-            }
-        };
-        opts_owned.push(("demuxer-cache-dir".into(), cache_dir.to_string_lossy().into_owned()));
         // normal videos reach mpv through the app's local stream proxy, which already
         // uses the user's proxy; mpv itself only fetches live streams directly, and can
         // only use HTTP proxies (127.0.0.1 is excluded through no_proxy, see main)
@@ -411,40 +398,62 @@ impl Player {
         if let Ok(f) = std::env::var("ASPECTUS_MPV_LOG") {
             opts_owned.push(("log-file".into(), f));
         }
-        // Apply user overrides from %APPDATA%\Aspectus\mpv.conf, keeping embedded vo/osc intact.
-        let user_conf = store::data_dir().join("mpv.conf");
-        if let Ok(text) = std::fs::read_to_string(&user_conf) {
-            for raw in text.lines() {
-                let line = raw.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-                    continue;
+        blocking(move || {
+            let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
+            let cache_dir = store::data_dir().join("playback-cache");
+            let cache_dir = match std::fs::create_dir_all(&cache_dir) {
+                Ok(()) => cache_dir,
+                Err(e) => {
+                    eprintln!("[player] Could not create playback cache directory: {e}");
+                    std::env::temp_dir()
                 }
-                let (k, v) = match line.split_once('=') {
-                    Some((k, v)) => (k.trim(), v.trim().trim_matches('"')),
-                    None => (line, "yes"),
-                };
-                if k.is_empty() || matches!(k, "vo" | "wid" | "osc" | "terminal" | "input-vo-keyboard" | "input-default-bindings") {
-                    continue;
+            };
+            opts_owned.push(("demuxer-cache-dir".into(), cache_dir.to_string_lossy().into_owned()));
+            // Apply user overrides from %APPDATA%\Aspectus\mpv.conf, keeping embedded vo/osc intact.
+            let user_conf = store::data_dir().join("mpv.conf");
+            if let Ok(text) = std::fs::read_to_string(&user_conf) {
+                for raw in text.lines() {
+                    let line = raw.trim();
+                    if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                        continue;
+                    }
+                    let (k, v) = match line.split_once('=') {
+                        Some((k, v)) => (k.trim(), v.trim().trim_matches('"')),
+                        None => (line, "yes"),
+                    };
+                    if k.is_empty() || matches!(k, "vo" | "wid" | "osc" | "terminal" | "input-vo-keyboard" | "input-default-bindings") {
+                        continue;
+                    }
+                    opts_owned.push((k.to_string(), v.to_string()));
                 }
-                opts_owned.push((k.to_string(), v.to_string()));
             }
-        }
-        let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        let t_init = std::time::Instant::now();
-        let created = Mpv::new(&refs, move |ev| {
-            let _ = tx.unbounded_send(ev);
-        });
-        if crate::perf::on() {
-            eprintln!("[mpv] engine created in {:?}", t_init.elapsed());
-        }
+            let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            let t_init = std::time::Instant::now();
+            let created = Mpv::new(&refs, move |ev| {
+                let _ = tx.unbounded_send(ev);
+            });
+            if crate::perf::on() {
+                eprintln!("[mpv] engine created in {:?}", t_init.elapsed());
+            }
+            (created, rx)
+        })
+    }
+
+    fn install_mpv(
+        &mut self,
+        created: Result<Arc<Mpv>, anyhow::Error>,
+        mut rx: futures::channel::mpsc::UnboundedReceiver<MpvEvent>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match created {
             Ok(m) => {
-                self.mpv = Some(m.clone());
+                self.mpv = Some(m);
+                self.init_error = None;
+                self.update_video_output(cx);
                 self.engine_generation += 1;
                 let generation = self.engine_generation;
                 cx.spawn(async move |this, cx| {
                     use futures::StreamExt;
-                    let mut rx = rx;
                     while let Some(ev) = rx.next().await {
                         // coalesce queued events
                         let mut batch = vec![ev];
@@ -466,7 +475,7 @@ impl Player {
                     }
                 })
                 .detach();
-                Some(m)
+                true
             }
             Err(e) => {
                 let error = e.to_string();
@@ -475,7 +484,7 @@ impl Player {
                     super::mpv::MISSING_WINDOWS_MPV => translate(super::mpv::MISSING_WINDOWS_MPV).to_owned(),
                     _ => tf!("Could not start the video engine (libmpv): {0}", error),
                 });
-                None
+                false
             }
         }
     }
@@ -505,17 +514,26 @@ impl Player {
         match ev {
             MpvEvent::Frame => {
                 if !self.foreground && !self.in_pip {
-                    if let Some(mpv) = &self.mpv { let _ = mpv.take_frame(); }
+                    if let Some(mpv) = &self.mpv {
+                        if let Some(frame) = mpv.take_frame() {
+                            mpv.recycle_frame(frame);
+                        }
+                    }
                     return;
                 }
-                let t0 = std::time::Instant::now();
+                let t0 = crate::perf::on().then(std::time::Instant::now);
                 crate::perf::add(&crate::perf::UI_FRAMES, 1);
-                let _g = scopeguard(move || crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64));
+                let _g = scopeguard(move || {
+                    if let Some(t0) = t0 {
+                        crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64);
+                    }
+                });
                 if let Some(m) = &self.mpv {
                     if let Some(f) = m.take_frame() {
                         // A seek or reload can redraw an empty surface before
                         // the first decoded picture at the new position arrives.
                         if self.hold_picture == Some(f.picture_serial) {
+                            m.recycle_frame(f);
                             return;
                         }
                         self.hold_picture = None;
@@ -746,7 +764,7 @@ impl Player {
     ) {
         self.queue_serial += 1;
         let serial = self.queue_serial;
-        self.queue = videos;
+        self.queue = Arc::new(videos);
         self.queue_pos = Some(start_idx);
         self.queue_shuffle = shuffle;
         self.queue_scroll_y = None;
@@ -763,7 +781,7 @@ impl Player {
                         if p.queue_serial != serial {
                             return false;
                         }
-                        if extend_queue(&mut p.queue, p.queue_pos, vids, p.queue_shuffle, &mut rand::rng()) > 0 {
+                        if extend_queue(Arc::make_mut(&mut p.queue), p.queue_pos, vids, p.queue_shuffle, &mut rand::rng()) > 0 {
                             cx.emit(PlayerEvent::QueueChanged);
                             cx.notify();
                         }
@@ -801,7 +819,7 @@ impl Player {
 
     pub fn replace_queue(&mut self, queue: Vec<VideoItem>, pos: Option<usize>) {
         self.queue_serial += 1;
-        self.queue = queue;
+        self.queue = Arc::new(queue);
         self.queue_pos = pos;
         self.queue_shuffle = false;
         self.queue_scroll_y = None;
@@ -826,7 +844,7 @@ impl Player {
     pub fn shuffle_queue(&mut self, cx: &mut Context<Self>) {
         use rand::seq::SliceRandom;
         let cur = self.queue_pos.and_then(|i| self.queue.get(i).cloned());
-        self.queue.shuffle(&mut rand::rng());
+        Arc::make_mut(&mut self.queue).shuffle(&mut rand::rng());
         if let Some(c) = cur {
             self.queue_pos = self.queue.iter().position(|v| v.id == c.id);
         }
@@ -836,11 +854,11 @@ impl Player {
         cx.notify();
     }
 
-    pub fn save_queue_scroll(&mut self, y: Pixels) {
+    pub fn save_queue_scroll(&mut self, y: ListOffset) {
         self.queue_scroll_y = Some((self.queue_serial, y));
     }
 
-    pub fn take_queue_scroll(&mut self) -> Option<Pixels> {
+    pub fn take_queue_scroll(&mut self) -> Option<ListOffset> {
         let (serial, y) = self.queue_scroll_y.take()?;
         (serial == self.queue_serial).then_some(y)
     }
@@ -997,9 +1015,8 @@ impl Player {
     pub(crate) fn save_progress(&mut self, force: bool) {
         if let Some(v) = &self.video {
             if self.time > 0.0 || (force && (self.playback_ready || self.last_progress_save > 0.0 || self.eof)) {
-                // the periodic save goes to a background thread; a forced one (switching
-                // videos, the end, quitting) is written before going on
-                store::history_progress_queued(&v.id, self.time, self.duration, force);
+                // Preserve the final position without pausing navigation for disk I/O.
+                store::history_progress_queued(&v.id, self.time, self.duration, false);
                 self.last_progress_save = self.time;
             }
         }
@@ -1041,12 +1058,7 @@ impl Player {
         self.preloaded_until = 0.0;
         self.set_playback_ready(false, cx);
         self.finish_playback_history();
-        let Some(mpv) = self.ensure_mpv(cx) else {
-            self.video = Some(video);
-            self.sync_idle(cx);
-            cx.notify();
-            return;
-        };
+        let new_engine = self.mpv.is_none().then(|| self.create_mpv());
         self.load_serial += 1;
         self.awaiting_streams = true;
         self.fallback_tried = false;
@@ -1079,7 +1091,9 @@ impl Player {
         for old in self.old_frames.drain(..) {
             cx.drop_image(old, None);
         }
-        let _ = mpv.command(&["stop"]);
+        if let Some(mpv) = &self.mpv {
+            let _ = mpv.command(&["stop"]);
+        }
         store::history_add(&video);
         self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), serial);
         self.sync_idle(cx);
@@ -1119,7 +1133,13 @@ impl Player {
         }
         cx.spawn(async move |this, cx| {
             let streams_id = id.clone();
-            let res = blocking(move || streams::get_streams(&streams_id)).await;
+            let resolve = blocking(move || streams::get_streams(&streams_id));
+            let (res, engine) = futures::join!(resolve, async move {
+                match new_engine {
+                    Some(engine) => Some(engine.await),
+                    None => None,
+                }
+            });
             if res.is_ok() {
                 if let Some(refresh) = refresh {
                     // Use fresher cross-device progress if it arrives shortly.
@@ -1130,7 +1150,19 @@ impl Player {
             }
             let _ = this.update(cx, |p, cx| {
                 if p.load_serial != serial {
+                    if let Some((Ok(mpv), _)) = engine {
+                        std::thread::spawn(move || drop(mpv));
+                    }
                     return;
+                }
+                if let Some((created, events)) = engine {
+                    if !p.install_mpv(created, events, cx) {
+                        p.awaiting_streams = false;
+                        p.loading = false;
+                        p.sync_idle(cx);
+                        cx.notify();
+                        return;
+                    }
                 }
                 match res {
                     Ok(info) => {

@@ -179,7 +179,7 @@ impl ShortsPage {
         v.is_short = true;
         let pl = self.player.clone();
         pl.update(cx, |p, cx| {
-            p.queue.clear();
+            p.queue = Arc::default();
             p.queue_pos = None;
             p.set_loop(!store::settings_snapshot().shorts_autoadvance);
             let same_playing = p.video.as_ref().map(|cur| cur.id.as_str()) == Some(v.id.as_str());

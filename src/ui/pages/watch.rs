@@ -68,7 +68,11 @@ pub struct WatchPage {
     local_playlist: Option<(i64, String, Vec<VideoItem>)>,
     /// the queue list; it opens scrolled to the video playing (each video is a
     /// new page, so its scroll position isn't kept)
-    queue_scroll: ScrollHandle,
+    queue_scroll: ListState,
+    queue_rows: usize,
+    music_queue_scroll: ListState,
+    music_queue_rows: usize,
+    queue_restore: Option<ListOffset>,
     queue_scrolled_to: Option<usize>,
     queue_scroll_pending: bool,
     chat: Option<LiveChat>,
@@ -153,16 +157,9 @@ impl WatchPage {
         } else if let Some(t) = start {
             pl.update(cx, |p, _| p.seek_to(t));
         }
-        let (queue_scroll, queue_scrolled_to) = {
-            let scroll = ScrollHandle::new();
-            let restored = pl.update(cx, |p, _| p.take_queue_scroll().map(|y| (y, p.queue_pos)));
-            if let Some((y, pos)) = restored {
-                scroll.set_offset(point(px(0.), y));
-                (scroll, pos)
-            } else {
-                (scroll, None)
-            }
-        };
+        let restored = pl.update(cx, |p, _| p.take_queue_scroll().map(|offset| (offset, p.queue_pos)));
+        let queue_scroll = ListState::new(0, ListAlignment::Top, px(150.));
+        let (queue_restore, queue_scrolled_to) = restored.map_or((None, None), |(offset, pos)| (Some(offset), pos));
         let mut s = Self {
             id,
             player: pl,
@@ -187,6 +184,10 @@ impl WatchPage {
             scroll: ScrollHandle::new(),
             local_playlist,
             queue_scroll,
+            queue_rows: 0,
+            music_queue_scroll: ListState::new(0, ListAlignment::Top, px(180.)),
+            music_queue_rows: 0,
+            queue_restore,
             queue_scrolled_to,
             queue_scroll_pending: false,
             chat: None,
@@ -505,7 +506,7 @@ impl WatchPage {
                                 // playlist queue
                                 if let Some(wp) = &w.playlist
                                     && !wp.items.is_empty()
-                                    && merge_playlist_window(&mut p.queue, &mut p.queue_pos, &wp.items, &full.id)
+                                    && merge_playlist_window(Arc::make_mut(&mut p.queue), &mut p.queue_pos, &wp.items, &full.id)
                                 {
                                     p.on_queue_replaced();
                                 }
@@ -1559,16 +1560,25 @@ impl WatchPage {
             .and_then(|w| w.playlist.as_ref().map(|p| p.title.clone()))
             .or(self.local_playlist.as_ref().map(|l| l.1.clone()))
             .unwrap_or_else(|| translate("Queue").into());
-        let mut list = div().id("queue-list").flex().flex_col().max_h(px(400.)).overflow_y_scroll().track_scroll(&self.queue_scroll);
+        let count = queue.len();
+        if self.queue_rows != count {
+            let shared = self.queue_rows.min(count);
+            self.queue_scroll.splice(shared..self.queue_rows, count - shared);
+            self.queue_rows = count;
+            self.queue_scroll.clone().with_uniform_item_height(px(54.));
+        }
+        if let Some(offset) = self.queue_restore.take() {
+            self.queue_scroll.scroll_to(offset);
+        }
         // Wait for the first layout pass before calling scroll_to_top_of_item;
         // GPUI only records overflow and bounds during prepaint, so an earlier
         // call is consumed without scrolling.
-        let laid_out = self.queue_scroll.bounds().size.height > px(0.);
+        let laid_out = self.queue_scroll.viewport_bounds().size.height > px(0.);
         match queue_scroll_action(pos, self.queue_scrolled_to, laid_out, self.queue_scroll_pending) {
             QueueScrollAction::ScrollTo(target) => {
                 self.queue_scrolled_to = pos;
                 // a row above the current one stays visible
-                self.queue_scroll.scroll_to_top_of_item(target);
+                self.queue_scroll.scroll_to(ListOffset { item_ix: target, offset_in_item: px(0.) });
             }
             QueueScrollAction::DeferUntilLaidOut => {
                 self.queue_scroll_pending = true;
@@ -1579,18 +1589,21 @@ impl WatchPage {
             }
             QueueScrollAction::None => {}
         }
-        for (i, v) in queue.iter().enumerate() {
-            let plc = pl.clone();
-            let page = cx.entity().downgrade();
+        let row_player = pl.clone();
+        let page = cx.entity().downgrade();
+        let row_list = list(self.queue_scroll.clone(), move |i, _, cx| {
+            let v = &queue[i];
+            let plc = row_player.clone();
+            let page = page.clone();
             // the playing video stays: removing it would leave the queue without a position
             let extra = if pos == Some(i) {
                 Vec::new()
             } else {
-                let plr = pl.clone();
+                let plr = row_player.clone();
                 vec![crate::ui::app::MenuItem::new("list-x", translate("Remove from queue"), move |_, cx| {
                     plr.update(cx, |p, cx| {
                         if i < p.queue.len() {
-                            p.queue.remove(i);
+                            Arc::make_mut(&mut p.queue).remove(i);
                             if let Some(cur) = p.queue_pos.filter(|c| *c > i) {
                                 p.queue_pos = Some(cur - 1);
                             }
@@ -1599,8 +1612,7 @@ impl WatchPage {
                     })
                 })]
             };
-            list = list.child(
-                div()
+            div()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -1610,7 +1622,7 @@ impl WatchPage {
                         v,
                         pos == Some(i),
                         Some(Arc::new(move |_, cx: &mut App| {
-                            let y = page.upgrade().map(|e| e.read(cx).queue_scroll.offset().y);
+                            let y = page.upgrade().map(|e| e.read(cx).queue_scroll.logical_scroll_top());
                             plc.update(cx, |p, cx| {
                                 if let Some(y) = y {
                                     p.save_queue_scroll(y);
@@ -1620,9 +1632,8 @@ impl WatchPage {
                         })),
                         extra,
                         cx,
-                    )),
-            );
-        }
+                    )).into_any_element()
+        }).h(px((count as f32 * 54.).min(400.))).w_full();
         let plc2 = pl.clone();
         let plc3 = pl.clone();
         Some(
@@ -1652,7 +1663,7 @@ impl WatchPage {
                                 .flex_1()
                                 .min_w_0()
                                 .child(selectable_text("queue-title", title).text_base().font_weight(FontWeight::BOLD).text_color(p.text).truncate())
-                                .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", pos.map(|p| p + 1).unwrap_or(0), queue.len()))),
+                                .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", pos.map(|p| p + 1).unwrap_or(0), count))),
                         )
                         .child(
                             div()
@@ -1666,14 +1677,14 @@ impl WatchPage {
                                 })),
                         ),
                 )
-                .child(nested_scroll("queue-wrap", list))
+                .child(nested_scroll("queue-wrap", row_list))
                 .into_any_element(),
         )
     }
 
     /// Music mode's "Now playing": the cover art (or the video) and what plays next,
     /// laid out like YouTube Music.
-    fn render_now_playing(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_now_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::ui::music;
         let p = pal(cx);
         let ui = *cx.global::<UiState>();
@@ -1751,55 +1762,67 @@ impl WatchPage {
             // the next song's page is still loading: the list it plays from is known
             .or_else(|| m.playlist_title.clone().filter(|(id, _)| self.playlist_id.as_ref() == Some(id)).map(|(_, t)| t))
             .unwrap_or_else(|| translate("Up next").to_string());
-        let mut list = div().id("music-queue").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
-        if queue.len() > 1 {
-            for (i, v) in queue.iter().enumerate() {
-                let current = pos == Some(i);
-                let pl = self.player.clone();
-                list = list.child(
-                    div()
-                        .id(("music-q", i))
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_2()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(current, |d| d.bg(p.surface2))
-                        .hover(move |s| s.bg(p.hover))
-                        .on_click(move |_, _, cx| pl.update(cx, |p, cx| p.play_queue_index(i, cx)))
-                        .child(
-                            div()
-                                .relative()
-                                .size(px(48.))
-                                .flex_none()
-                                .rounded_sm()
-                                .overflow_hidden()
-                                .bg(p.surface)
-                                .child(music::cover(&v.id, px(4.)))
-                                .when(current, |d| {
-                                    d.child(div().absolute().inset_0().bg(hsla(0., 0., 0., 0.5)).flex().items_center().justify_center().child(icon("audio-lines").size_5().text_color(white())))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(v.title.clone()))
-                                .child(div().text_sm().text_color(p.text2).truncate().child(v.channel_name.clone())),
-                        )
-                        .children(v.duration_text.clone().map(|d| div().flex_none().text_sm().text_color(p.text2).child(d))),
-                );
+        let count = queue.len();
+        let queue_list = if count > 1 {
+            if self.music_queue_rows != count {
+                let shared = self.music_queue_rows.min(count);
+                self.music_queue_scroll.splice(shared..self.music_queue_rows, count - shared);
+                self.music_queue_rows = count;
+                self.music_queue_scroll.clone().with_uniform_item_height(px(64.));
             }
-        } else if let Some(w) = self.info.ready().cloned() {
-            // nothing queued: YouTube's suggestions, as autoplay would take them
-            list = list.child(self.render_related(&w, cx));
+            let player = self.player.clone();
+            let scroll = self.music_queue_scroll.clone();
+            let content = list(scroll.clone(), move |i, _, _| {
+                let v = &queue[i];
+                let current = pos == Some(i);
+                let pl = player.clone();
+            div()
+                .id(("music-q", i))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .when(current, |d| d.bg(p.surface2))
+                .hover(move |s| s.bg(p.hover))
+                .on_click(move |_, _, cx| pl.update(cx, |p, cx| p.play_queue_index(i, cx)))
+                .child(
+                    div()
+                        .relative()
+                        .size(px(48.))
+                        .flex_none()
+                        .rounded_sm()
+                        .overflow_hidden()
+                        .bg(p.surface)
+                        .child(music::cover(&v.id, px(4.)))
+                        .when(current, |d| {
+                            d.child(div().absolute().inset_0().bg(hsla(0., 0., 0., 0.5)).flex().items_center().justify_center().child(icon("audio-lines").size_5().text_color(white())))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(v.title.clone()))
+                        .child(div().text_sm().text_color(p.text2).truncate().child(v.channel_name.clone())),
+                )
+                .children(v.duration_text.clone().map(|d| div().flex_none().text_sm().text_color(p.text2).child(d))).into_any_element()
+            }).absolute().inset_0();
+            div().relative().flex_1().min_h_0()
+                .child(scroll_viewport("music-queue", &scroll, content, window, cx)).into_any_element()
         } else {
-            list = list.child(spinner(cx));
-        }
+            let mut body = div().id("music-related").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+            if let Some(w) = self.info.ready().cloned() {
+                body = body.child(self.render_related(&w, cx));
+            } else {
+                body = body.child(spinner(cx));
+            }
+            body.into_any_element()
+        };
         let right = div()
             .flex()
             .flex_col()
@@ -1823,7 +1846,7 @@ impl WatchPage {
                     .child(div().text_xs().text_color(p.text2).child(translate("Playing from").to_string()))
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(source)),
             )
-            .child(list);
+            .child(queue_list);
         div()
             .size_full()
             .flex()
@@ -1953,7 +1976,7 @@ impl Render for WatchPage {
             return div().size_full().bg(black()).child(crate::ui::slot::player_slot(cx)).into_any_element();
         }
         if crate::ui::music::on(cx) {
-            return self.render_now_playing(cx);
+            return self.render_now_playing(window, cx);
         }
         let vp = ui.viewport;
         let avail = vp.width - px(48.);

@@ -116,43 +116,59 @@ pub fn icon(name: &str) -> Svg {
 
 // ───────────────────────── background work ─────────────────────────
 
-/// Runs blocking work on a bounded worker pool and returns a future for its result.
-pub fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = T> {
-    use parking_lot::{Condvar, Mutex};
-    use std::collections::VecDeque;
-    use std::sync::{Arc, OnceLock};
-    type Job = Box<dyn FnOnce() + Send>;
-    static POOL: OnceLock<Arc<(Mutex<VecDeque<Job>>, Condvar)>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        let pair = Arc::new((Mutex::new(VecDeque::<Job>::new()), Condvar::new()));
-        for i in 0..16 {
-            let worker_pair = pair.clone();
+type BlockingJob = Box<dyn FnOnce() + Send>;
+
+struct BlockingPool {
+    sender: futures::lock::Mutex<futures::channel::mpsc::Sender<BlockingJob>>,
+}
+
+impl BlockingPool {
+    fn new(name: &str, workers: usize, capacity: usize) -> Self {
+        use futures::StreamExt;
+
+        let (sender, receiver) = futures::channel::mpsc::channel::<BlockingJob>(capacity);
+        let receiver = Arc::new(parking_lot::Mutex::new(receiver));
+        for index in 0..workers {
+            let receiver = receiver.clone();
             std::thread::Builder::new()
-                .name(format!("ui-worker-{i}"))
-                .spawn(move || {
-                    let (queue, cv) = &*worker_pair;
-                    loop {
-                        let job = {
-                            let mut q = queue.lock();
-                            while q.is_empty() {
-                                cv.wait(&mut q);
-                            }
-                            q.pop_front().unwrap()
-                        };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                    }
+                .name(format!("{name}-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut receiver = receiver.lock();
+                        futures::executor::block_on(receiver.next())
+                    };
+                    let Some(job) = job else { break };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 })
-                .ok();
+                .expect("start blocking worker");
         }
-        pair
-    });
-    let (queue, cv) = &**pool;
-    let (tx, rx) = futures::channel::oneshot::channel();
-    queue.lock().push_back(Box::new(move || {
-        let _ = tx.send(f());
-    }));
-    cv.notify_one();
-    async move { rx.await.expect("worker thread panicked") }
+        Self { sender: futures::lock::Mutex::new(sender) }
+    }
+
+    async fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
+        use futures::SinkExt;
+        let (send, receive) = futures::channel::oneshot::channel();
+        {
+            let mut queue = self.sender.lock().await;
+            queue.send(Box::new(move || {
+                if !send.is_canceled() {
+                    let _ = send.send(f());
+                }
+            })).await.expect("blocking workers closed");
+        }
+        receive.await.expect("blocking worker panicked")
+    }
+}
+
+/// Keep user-initiated navigation and playback separate from background requests.
+pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    static POOL: std::sync::OnceLock<BlockingPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| BlockingPool::new("ui-worker", 14, 48)).run(f).await
+}
+
+pub async fn blocking_speculative<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    static POOL: std::sync::OnceLock<BlockingPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| BlockingPool::new("background-worker", 2, 8)).run(f).await
 }
 
 // ───────────────────────── HTTP client for gpui img() ─────────────────────────

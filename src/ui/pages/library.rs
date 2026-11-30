@@ -8,6 +8,12 @@ use crate::ui::widgets::*;
 use crate::ui::*;
 use gpui_kit::component::input::{Input, InputState};
 use std::collections::HashSet;
+use std::sync::Arc;
+
+enum DeviceHistoryRow {
+    Day(String),
+    Video(store::HistoryEntry),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum HistTab {
@@ -21,15 +27,24 @@ pub struct HistoryPage {
     scroll: ScrollHandle,
     limit: usize,
     last_count: usize,
-    cached_device: Option<(u64, String, usize, Vec<store::HistoryEntry>)>,
+    device_scroll: ListState,
+    device_geometry: Pixels,
+    device_request: Option<(u64, String, usize)>,
+    device_rows: Arc<Vec<DeviceHistoryRow>>,
+    device_task: Option<Task<()>>,
+    device_estimate_pending: bool,
     tab: HistTab,
     account: Option<Account>,
     snapshot: Option<Snapshot>,
-    yt: Option<Load<Vec<Entry>>>,
+    yt: Option<Load<Arc<Vec<Entry>>>>,
+    account_scroll: ListState,
+    account_rows: Arc<Vec<usize>>,
+    account_rows_source: Option<(Arc<Vec<Entry>>, String)>,
     yt_cont: Option<String>,
     yt_loading_more: bool,
     yt_loaded_more: bool,
     yt_head: HashSet<String>,
+    yt_seen_tokens: HashSet<String>,
     yt_revision: u64,
 }
 
@@ -44,21 +59,84 @@ impl HistoryPage {
             scroll: ScrollHandle::new(),
             limit: 100,
             last_count: 0,
-            cached_device: None,
+            device_scroll: ListState::new(0, ListAlignment::Top, px(240.)),
+            device_geometry: px(0.),
+            device_request: None,
+            device_rows: Arc::default(),
+            device_task: None,
+            device_estimate_pending: false,
             tab,
             account,
             snapshot: None,
             yt: None,
+            account_scroll: ListState::new(0, ListAlignment::Top, px(240.)),
+            account_rows: Arc::default(),
+            account_rows_source: None,
             yt_cont: None,
             yt_loading_more: false,
             yt_loaded_more: false,
             yt_head: HashSet::new(),
+            yt_seen_tokens: HashSet::new(),
             yt_revision: 0,
         };
         refresh_current(cx, true);
         s.update_snapshot(cx);
         cx.observe_global::<AccountHistory>(|this, cx| this.update_snapshot(cx)).detach();
         s
+    }
+
+    fn load_device(&mut self, query: &str, cx: &mut Context<Self>) {
+        let generation = store::history_generation();
+        if self.device_request.as_ref().is_some_and(|(g, q, limit)| *g == generation && q == query && *limit == self.limit) {
+            return;
+        }
+        let query_changed = self.device_request.as_ref().is_none_or(|(_, previous, _)| previous != query);
+        if query_changed {
+            self.limit = 100;
+            self.last_count = 0;
+            self.device_rows = Arc::default();
+            self.device_scroll.reset(0);
+        }
+        let request = (generation, query.to_owned(), self.limit);
+        self.device_request = Some(request.clone());
+        self.device_task = Some(cx.spawn(async move |this, cx| {
+            if !request.1.is_empty() {
+                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+            }
+            let read = request.clone();
+            let (count, rows) = blocking(move || {
+                let entries = store::history_list(&read.1, read.2);
+                let count = entries.len();
+                let mut rows = Vec::with_capacity(count);
+                let mut previous = None;
+                for entry in entries {
+                    let date = chrono::DateTime::from_timestamp(entry.watched_at, 0)
+                        .map(|date| date.with_timezone(&chrono::Local).date_naive());
+                    if date != previous {
+                        if let Some(day) = date {
+                            rows.push(DeviceHistoryRow::Day(day.format("%A, %B %-d, %Y").to_string()));
+                        }
+                        previous = date;
+                    }
+                    rows.push(DeviceHistoryRow::Video(entry));
+                }
+                (count, rows)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.device_request.as_ref() != Some(&request) {
+                    return;
+                }
+                let old = this.device_rows.len();
+                let shared = old.min(rows.len());
+                this.device_scroll.splice(shared..old, rows.len() - shared);
+                this.device_scroll.remeasure_items(0..shared);
+                this.last_count = count;
+                this.device_rows = Arc::new(rows);
+                this.device_task = None;
+                this.device_estimate_pending = true;
+                cx.notify();
+            });
+        }));
     }
 
     fn update_snapshot(&mut self, cx: &mut Context<Self>) {
@@ -71,8 +149,12 @@ impl HistoryPage {
             self.yt_loading_more = false;
             self.yt_loaded_more = false;
             self.yt_head.clear();
+            self.yt_seen_tokens.clear();
             self.yt_revision += 1;
             self.yt = None;
+            self.account_rows = Arc::default();
+            self.account_rows_source = None;
+            self.account_scroll.reset(0);
             if key.is_none() && self.tab == HistTab::Account {
                 self.tab = HistTab::Device;
             }
@@ -92,16 +174,17 @@ impl HistoryPage {
                     // pages or interrupt an in-flight continuation.
                     if self.yt_loaded_more || self.yt_loading_more {
                         if let Some(Load::Ready(existing)) = &mut self.yt {
-                            entries.extend(existing.drain(..).filter(|entry| {
+                            entries.extend(Arc::make_mut(existing).drain(..).filter(|entry| {
                                 !self.yt_head.contains(&entry.video.id) && !head.contains(&entry.video.id)
                             }));
                         }
                     } else {
                         self.yt_revision += 1;
+                        self.yt_seen_tokens.clear();
                         self.yt_cont = page.continuation.clone();
                     }
                     self.yt_head = head;
-                    self.yt = Some(Load::Ready(entries));
+                    self.yt = Some(Load::Ready(Arc::new(entries)));
                 }
                 Err(error) if !matches!(self.yt, Some(Load::Ready(_))) => self.yt = Some(Load::Error(error.clone())),
                 Err(_) => {}
@@ -122,6 +205,7 @@ impl HistoryPage {
             self.yt_loading_more = false;
             return;
         };
+        self.yt_seen_tokens.insert(tok.clone());
         let revision = self.yt_revision;
         cx.spawn(async move |this, cx| {
             let res = blocking(move || account.page(Some(&tok))).await;
@@ -131,11 +215,11 @@ impl HistoryPage {
                 }
                 t.yt_loading_more = false;
                 if let Ok(page) = res {
-                    t.yt_cont = page.continuation;
+                    t.yt_cont = page.continuation.filter(|token| !t.yt_seen_tokens.contains(token));
                     t.yt_loaded_more = true;
                     if let Some(Load::Ready(list)) = &mut t.yt {
                         let seen: HashSet<String> = list.iter().map(|entry| entry.video.id.clone()).collect();
-                        list.extend(page.entries.into_iter().filter(|entry| !seen.contains(&entry.video.id)));
+                        Arc::make_mut(list).extend(page.entries.into_iter().filter(|entry| !seen.contains(&entry.video.id)));
                     }
                 }
                 cx.notify();
@@ -144,48 +228,67 @@ impl HistoryPage {
         .detach();
     }
 
-    fn account_list(&mut self, q: &str, cx: &mut Context<Self>) -> Div {
-        let mut list = div().flex().flex_col().gap_4().flex_1().min_w_0();
-        let has_more = self.yt_cont.is_some();
-        let shown: Vec<&Entry> = match &self.yt {
-            None => return list.child(empty_state("history", "Sign in to see your YouTube watch history", "", cx)),
-            Some(Load::Loading) => return list.child(loading_row(cx)),
-            Some(Load::Error(e)) => {
-                let e = e.clone();
-                return list.child(empty_state("cloud-off", "Could not load your YouTube history", &e, cx));
-            }
-            Some(Load::Ready(videos)) => {
-                let ql = q.to_lowercase();
-                videos.iter().filter(|entry| {
-                    let v = &entry.video;
-                    ql.is_empty() || v.title.to_lowercase().contains(&ql) || v.channel_name.to_lowercase().contains(&ql)
-                }).collect()
-            }
+    fn account_list(&mut self, q: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let entries = match &self.yt {
+            None => return empty_state("history", "Sign in to see your YouTube watch history", "", cx).into_any_element(),
+            Some(Load::Loading) => return loading_row(cx).into_any_element(),
+            Some(Load::Error(error)) => return empty_state("cloud-off", "Could not load your YouTube history", error, cx).into_any_element(),
+            Some(Load::Ready(entries)) => entries.clone(),
         };
-        if shown.is_empty() {
-            list = list.child(empty_state("history", if q.is_empty() { "Your YouTube watch history is empty" } else { "No matches" }, "", cx));
+        if !self.account_rows_source.as_ref().is_some_and(|(source, query)| Arc::ptr_eq(source, &entries) && query == q) {
+            let query_changed = self.account_rows_source.as_ref().is_some_and(|(_, query)| query != q);
+            let lower = q.to_lowercase();
+            let rows: Vec<_> = entries.iter().enumerate().filter_map(|(index, entry)| {
+                let v = &entry.video;
+                (lower.is_empty() || v.title.to_lowercase().contains(&lower)
+                    || v.channel_name.to_lowercase().contains(&lower)).then_some(index)
+            }).collect();
+            let old = self.account_rows.len();
+            let shared = old.min(rows.len());
+            self.account_scroll.splice(shared..old, rows.len() - shared);
+            self.account_scroll.remeasure_items(0..shared);
+            if query_changed {
+                self.account_scroll.scroll_to(ListOffset::default());
+            }
+            self.account_rows = Arc::new(rows);
+            self.account_rows_source = Some((entries.clone(), q.to_owned()));
+            let scroll = self.account_scroll.clone();
+            let entity = cx.entity_id();
+            window.on_next_frame(move |_, cx| {
+                scroll.with_uniform_item_height(px(167.));
+                cx.notify(entity);
+            });
         }
-        for entry in shown {
+        if self.account_rows.is_empty() {
+            if self.yt_cont.is_some() && !self.yt_loading_more {
+                self.yt_loading_more = true;
+                cx.defer_in_entity(Self::load_more_yt);
+            }
+            if self.yt_loading_more {
+                return loading_row(cx).into_any_element();
+            }
+            return empty_state("history", if q.is_empty() { "Your YouTube watch history is empty" } else { "No matches" }, "", cx)
+                .into_any_element();
+        }
+        let rows = self.account_rows.clone();
+        let page = cx.entity().downgrade();
+        let scroll = self.account_scroll.clone();
+        let content = list(scroll.clone(), move |index, _, cx| {
+            let entry = &entries[rows[index]];
             let v = &entry.video;
             let id = v.id.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(video_row(v, px(246.), cx)))
-                    .when(entry.removal_token.is_some(), |d| {
-                        d.child(icon_button(SharedString::from(format!("yhx-{}", v.id)), "x", cx).on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.remove_account_entry(id.clone(), cx);
-                        })))
-                    }),
-            );
-        }
-        if has_more {
-            list = list.child(loading_row(cx));
-        }
-        list
+            let page = page.clone();
+            div().flex().items_start().gap_2().pb_4()
+                .child(div().flex_1().min_w_0().child(video_row(v, px(246.), cx)))
+                .when(entry.removal_token.is_some(), |row| {
+                    row.child(icon_button(SharedString::from(format!("yhx-{id}")), "x", cx).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = page.update(cx, |page, cx| page.remove_account_entry(id.clone(), cx));
+                    }))
+                }).into_any_element()
+        }).absolute().inset_0();
+        div().relative().size_full().child(scroll_viewport("account-history-scroll", &scroll, content, window, cx))
+            .into_any_element()
     }
 
     /// Removes an entry in the same account that supplied its feedback token.
@@ -194,7 +297,7 @@ impl HistoryPage {
         let Some(Load::Ready(list)) = &mut self.yt else { return };
         let Some(pos) = list.iter().position(|entry| entry.video.id == id) else { return };
         let Some(token) = list[pos].removal_token.clone() else { return };
-        let removed = list.remove(pos);
+        let removed = Arc::make_mut(list).remove(pos);
         let key = account.key();
         let revision = self.yt_revision;
         cx.notify();
@@ -211,7 +314,7 @@ impl HistoryPage {
                 Ok(()) => {
                     if t.account.as_ref().map(Account::key) == Some(key) {
                         if let Some(Load::Ready(list)) = &mut t.yt {
-                            list.retain(|entry| entry.video.id != id);
+                            Arc::make_mut(list).retain(|entry| entry.video.id != id);
                         }
                     }
                     toast(cx, translate("Removed from watch history"));
@@ -220,6 +323,7 @@ impl HistoryPage {
                 Err(e) => {
                     if t.yt_revision == revision {
                         if let Some(Load::Ready(list)) = &mut t.yt {
+                            let list = Arc::make_mut(list);
                             list.insert(pos.min(list.len()), removed);
                         }
                     }
@@ -277,15 +381,16 @@ impl Render for HistoryPage {
         let p = pal(cx);
         let s = store::settings_snapshot();
         let q = self.filter.read(cx).value().to_string();
-        if near_bottom(&self.scroll, 800.0) {
-            match self.tab {
-                HistTab::Device if self.last_count == self.limit && self.limit < 2000 => self.limit += 100,
-                HistTab::Account if !self.yt_loading_more && self.yt_cont.is_some() => {
-                    self.yt_loading_more = true;
-                    cx.defer_in_entity(|t, cx| t.load_more_yt(cx));
-                }
-                _ => {}
+        if self.tab == HistTab::Device {
+            if self.device_task.is_none() && self.last_count == self.limit && self.limit < 2000
+                && near_bottom(&self.device_scroll, 800.0) {
+                self.limit += 100;
             }
+            self.load_device(&q, cx);
+        } else if self.tab == HistTab::Account && !self.yt_loading_more && self.yt_cont.is_some()
+            && near_bottom(&self.account_scroll, 800.0) {
+            self.yt_loading_more = true;
+            cx.defer_in_entity(|this, cx| this.load_more_yt(cx));
         }
         let width = content_width(cx).min(px(1100.));
         let signed_in = self.account.is_some();
@@ -304,50 +409,54 @@ impl Render for HistoryPage {
                 cx.notify();
             })));
         }
-        let entries = if self.tab == HistTab::Device {
-            let gen_ = store::generation();
-            let hit = self.cached_device.as_ref().is_some_and(|(g, cq, cl, _)| *g == gen_ && cq == &q && *cl == self.limit);
-            if !hit {
-                let list = store::history_list(&q, self.limit);
-                self.last_count = list.len();
-                self.cached_device = Some((gen_, q.clone(), self.limit, list));
+        let body = match self.tab {
+            HistTab::Account => self.account_list(&q, window, cx),
+            HistTab::Searches => self.search_list(&q, cx).into_any_element(),
+            HistTab::Device if self.device_rows.is_empty() => {
+                if self.device_task.is_some() {
+                    loading_row(cx).into_any_element()
+                } else {
+                    empty_state("history", if q.is_empty() { "Your watch history is empty" } else { "No matches" }, "", cx)
+                        .into_any_element()
+                }
             }
-            self.cached_device.as_ref().map(|(_, _, _, l)| l.clone()).unwrap_or_default()
-        } else {
-            Vec::new()
+            HistTab::Device => {
+                let rows = self.device_rows.clone();
+                if self.device_geometry != width {
+                    self.device_geometry = width;
+                    self.device_scroll.remeasure();
+                    self.device_estimate_pending = true;
+                }
+                if std::mem::take(&mut self.device_estimate_pending) {
+                    let scroll = self.device_scroll.clone();
+                    let entity = cx.entity_id();
+                    window.on_next_frame(move |_, cx| {
+                        scroll.with_uniform_item_height(px(167.));
+                        cx.notify(entity);
+                    });
+                }
+                let state = self.device_scroll.clone();
+                let content = list(state.clone(), move |index, _, cx| {
+                    match &rows[index] {
+                        DeviceHistoryRow::Day(day) => div().py_4().text_lg().font_weight(FontWeight::BOLD)
+                            .text_color(p.text).child(day.clone()).into_any_element(),
+                        DeviceHistoryRow::Video(entry) => {
+                            let id = entry.video.id.clone();
+                            div().flex().items_start().gap_2().pb_4()
+                                .child(div().flex_1().min_w_0().child(video_row(&entry.video, px(246.), cx)))
+                                .child(icon_button(SharedString::from(format!("hx-{id}")), "x", cx).on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    store::history_remove(&id);
+                                    cx.default_global::<Watched>().0.remove(&id);
+                                    crate::ui::app::refresh_all_pages(cx);
+                                })).into_any_element()
+                        }
+                    }
+                }).absolute().inset_0();
+                div().relative().size_full().child(scroll_viewport("device-history-scroll", &state, content, window, cx))
+                    .into_any_element()
+            }
         };
-        let mut list = div().flex().flex_col().gap_4().flex_1().min_w_0();
-        let mut cur_day = String::new();
-        for h in &entries {
-            let day = chrono::DateTime::from_timestamp(h.watched_at, 0)
-                .map(|d| d.with_timezone(&chrono::Local).format("%A, %B %-d, %Y").to_string())
-                .unwrap_or_default();
-            if day != cur_day {
-                list = list.child(div().pt_4().text_lg().font_weight(FontWeight::BOLD).text_color(p.text).child(day.clone()));
-                cur_day = day;
-            }
-            let id = h.video.id.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(video_row(&h.video, px(246.), cx)))
-                    .child(icon_button(SharedString::from(format!("hx-{}", h.video.id)), "x", cx).on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        store::history_remove(&id);
-                        cx.default_global::<Watched>().0.remove(&id);
-                        crate::ui::app::refresh_all_pages(cx);
-                    }))),
-            );
-        }
-        if self.tab == HistTab::Account {
-            list = self.account_list(&q, cx);
-        } else if self.tab == HistTab::Searches {
-            list = self.search_list(&q, cx);
-        } else if entries.is_empty() {
-            list = list.child(empty_state("history", if q.is_empty() { "Your watch history is empty" } else { "No matches" }, "", cx));
-        }
         let side = div()
             .flex()
             .flex_col()
@@ -377,17 +486,18 @@ impl Render for HistoryPage {
                     cx.notify();
                 })),
             );
-        page_scroll("hist-scroll", &self.scroll).child(
-            div().flex().justify_center().px_6().pt_6().pb_24().child(
-                div()
-                    .w(width)
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(section_title(translate("History"), cx).text_3xl())
-                    .child(tabs)
-                    .child(div().flex().gap_8().child(list).child(side)),
-            ),
+        let body = if self.tab != HistTab::Searches {
+            body
+        } else {
+            page_scroll("hist-scroll", &self.scroll).child(body).into_any_element()
+        };
+        div().size_full().flex().justify_center().px_6().pt_6().child(
+            div().w(width).h_full().flex().flex_col().gap_4()
+                .child(section_title(translate("History"), cx).text_3xl())
+                .child(tabs)
+                .child(div().flex().flex_1().min_h_0().gap_8()
+                    .child(div().relative().flex_1().min_w_0().h_full().child(body))
+                    .child(side)),
         )
     }
 }
@@ -397,12 +507,17 @@ pub struct LibraryPage {
     /// the signed-in account's YouTube playlists
     yt: Option<Load<Vec<crate::api::types::PlaylistItem>>>,
     was_signed_in: bool,
+    recent_history: Arc<Vec<crate::api::types::VideoItem>>,
+    history_generation: Option<u64>,
 }
 
 impl LibraryPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let signed_in = crate::api::auth::signed_in();
-        let mut s = Self { scroll: ScrollHandle::new(), yt: None, was_signed_in: signed_in };
+        let mut s = Self {
+            scroll: ScrollHandle::new(), yt: None, was_signed_in: signed_in,
+            recent_history: Arc::default(), history_generation: None,
+        };
         if signed_in {
             s.fetch_yt(cx);
         }
@@ -492,7 +607,20 @@ impl Render for LibraryPage {
                 .into_any_element(),
         );
         let saved = store::saved_playlists();
-        let history: Vec<_> = store::history_list("", 12).into_iter().map(|h| h.video).collect();
+        let generation = store::history_generation();
+        if self.history_generation != Some(generation) {
+            self.history_generation = Some(generation);
+            cx.spawn(async move |this, cx| {
+                let videos = blocking(|| store::history_list("", 12).into_iter().map(|entry| entry.video).collect()).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.history_generation == Some(generation) {
+                        this.recent_history = Arc::new(videos);
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+        let history = self.recent_history.clone();
         let (_, hw) = grid_columns(width, 220.0, window.rem_size());
         page_scroll("lib-scroll", &self.scroll).child(
             div()

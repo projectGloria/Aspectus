@@ -754,7 +754,10 @@ impl Mpv {
                     let mut data = r.frame.lock().take().map(|f| f.data)
                         .or_else(|| r.spare.lock().take())
                         .filter(|d| d.capacity() >= bytes)
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| {
+                            crate::perf::add(&crate::perf::MPV_NEW_BUFFERS, 1);
+                            vec![0; bytes]
+                        });
                     if (w, h) != last_size || data.len() != bytes {
                         last_size = (w, h);
                         if data.len() != bytes {
@@ -772,14 +775,16 @@ impl Mpv {
                         mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
                         mpv_render_param { kind: 0, data: std::ptr::null_mut() },
                     ];
-                    let t0 = std::time::Instant::now();
+                    let t0 = crate::perf::on().then(std::time::Instant::now);
                     let mut info = RenderFrameInfo::default();
                     let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
                     let info_result = (f.rc_get_info)(rc_ptr.0, param);
                     let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
-                    crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
-                    crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+                    if let Some(t0) = t0 {
+                        crate::perf::record_mpv_render(t0.elapsed());
+                    }
                     if rc < 0 {
+                        *r.spare.lock() = Some(data);
                         continue;
                     }
                     // Resizing the window and redrawing subtitles can both

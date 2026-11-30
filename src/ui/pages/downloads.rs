@@ -11,7 +11,8 @@ pub struct DownloadsPage {
 }
 
 impl DownloadsPage {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<Downloads>(|_, cx| cx.notify()).detach();
         Self { scroll: ScrollHandle::new(), ytdlp_available: crate::api::streams::ytdlp_path().is_some() }
     }
 }

@@ -143,6 +143,8 @@ pub struct Settings {
     pub original_audio: bool,
     /// play a muted preview when the pointer rests on a thumbnail
     pub hover_preview: bool,
+    /// resolve video streams in advance when the pointer rests on a card
+    pub hover_prefetch: bool,
     /// show archived annotations (notes and links YouTube removed in 2019)
     pub annotations: bool,
     /// crop or zoom of the picture, a value of `player::aspect::MODES` ("original", "auto", "21:9"...)
@@ -278,6 +280,7 @@ impl Default for Settings {
             double_click_fullscreen: true,
             original_audio: true,
             hover_preview: true,
+            hover_prefetch: false,
         }
     }
 }
@@ -489,7 +492,10 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS history_sync (video_id TEXT PRIMARY KEY, account TEXT, remote_progress REAL, local_updated_at INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0);
      CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, protected INTEGER NOT NULL DEFAULT 0, yt_id TEXT);
      CREATE TABLE IF NOT EXISTS playlist_items (playlist_id INTEGER NOT NULL, video_id TEXT NOT NULL, json TEXT NOT NULL, added_at INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(playlist_id, video_id));
+     CREATE INDEX IF NOT EXISTS idx_playlist_items_position ON playlist_items(playlist_id, position);
      CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
+     CREATE INDEX IF NOT EXISTS idx_search_history_query_nocase ON search_history(query COLLATE NOCASE);
+     CREATE INDEX IF NOT EXISTS idx_search_history_recency ON search_history(at DESC);
      CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS channel_speed (channel_id TEXT PRIMARY KEY, speed REAL NOT NULL);
      CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);";
@@ -640,6 +646,22 @@ fn db() -> &'static Mutex<Connection> {
 pub fn init() {
     let _ = db();
     let _ = settings_snapshot();
+}
+
+/// WAL readers can scan history without holding the lock used by UI writes.
+fn read_connection() -> rusqlite::Result<Connection> {
+    let _ = db();
+    Connection::open_with_flags(data_dir().join("aspectus.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+static HISTORY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn history_generation() -> u64 {
+    HISTORY_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn history_changed() {
+    HISTORY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 fn load_setting_json<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
@@ -934,6 +956,7 @@ pub fn history_add(v: &VideoItem) {
         )?;
         tx.execute("UPDATE history_sync SET removed=0 WHERE video_id=?1 AND removed<>0", [&v.id])?;
         tx.commit()?;
+        history_changed();
         Ok(())
     })();
     if let Err(error) = result {
@@ -972,37 +995,49 @@ pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
 /// few seconds, and a slow disk must not stall the UI thread (it draws the video).
 /// Writes keep their order; with `wait`, this returns once the write (and every
 /// one queued before it) is done.
-pub fn history_progress_queued(video_id: &str, progress: f64, duration: f64, wait: bool) {
-    type Job = (String, f64, f64, Option<std::sync::mpsc::Sender<()>>);
-    static WORKER: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
-    let tx = WORKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+type ProgressJob = Box<dyn FnOnce() + Send>;
+
+fn history_writer() -> &'static std::sync::mpsc::Sender<ProgressJob> {
+    static WORKER: OnceLock<std::sync::mpsc::Sender<ProgressJob>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ProgressJob>();
         let _ = std::thread::Builder::new().name("history-progress".into()).spawn(move || {
-            for (id, p, d, done) in rx {
-                history_progress(&id, p, d);
-                if let Some(done) = done {
-                    let _ = done.send(());
-                }
+            for job in rx {
+                job();
             }
         });
-        Mutex::new(tx)
-    });
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    if tx.lock().send((video_id.to_string(), progress, duration, wait.then_some(done_tx))).is_err() {
-        history_progress(video_id, progress, duration);
-        return;
+        tx
+    })
+}
+
+pub fn history_progress_queued(video_id: &str, progress: f64, duration: f64, wait: bool) {
+    let id = video_id.to_owned();
+    if let Err(error) = history_writer().send(Box::new(move || history_progress(&id, progress, duration))) {
+        (error.0)();
     }
     if wait {
-        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        flush_history_progress();
+    }
+}
+
+pub fn flush_history_progress() {
+    let (done, pending) = std::sync::mpsc::channel();
+    if history_writer().send(Box::new(move || { let _ = done.send(()); })).is_ok() {
+        let _ = pending.recv_timeout(std::time::Duration::from_secs(5));
     }
 }
 
 pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
-    let conn = db().lock();
+    let Ok(conn) = read_connection() else { return Vec::new() };
+    let q = query.to_lowercase();
+    if q.chars().count() >= 3 && !q.contains('\0') {
+        if let Some(entries) = indexed_history(&conn, &q, limit) {
+            return entries;
+        }
+    }
     let Ok(mut st) = conn.prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC") else {
         return Vec::new();
     };
-    let q = query.to_lowercase();
     let Ok(rows) = st.query_map([], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
     }) else {
@@ -1018,9 +1053,104 @@ pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
         .collect()
 }
 
+struct HistoryIndex {
+    generation: u64,
+    search: Connection,
+}
+
+impl HistoryIndex {
+    fn build(source: &Connection, generation: u64) -> rusqlite::Result<Self> {
+        let mut search = Connection::open_in_memory()?;
+        search.execute_batch(
+            "CREATE VIRTUAL TABLE history_text USING fts5(
+                 title, channel, video_id UNINDEXED, watched_at UNINDEXED,
+                 tokenize='trigram case_sensitive 1'
+             )",
+        )?;
+        let tx = search.transaction()?;
+        {
+            let mut read = source.prepare("SELECT video_id, json, watched_at FROM history ORDER BY watched_at DESC")?;
+            let mut rows = read.query([])?;
+            let mut write = tx.prepare("INSERT INTO history_text VALUES (?1, ?2, ?3, ?4)")?;
+            while let Some(row) = rows.next()? {
+                let Ok(video) = serde_json::from_str::<VideoItem>(row.get_ref(1)?.as_str()?) else {
+                    continue;
+                };
+                write.execute(params![
+                    video.title.to_lowercase(),
+                    video.channel_name.to_lowercase(),
+                    row.get_ref(0)?.as_str()?,
+                    row.get::<_, i64>(2)?,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(Self { generation, search })
+    }
+
+    fn matches(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<String>> {
+        let literal = format!("\"{}\"", query.replace('"', "\"\""));
+        let mut st = self.search.prepare_cached(
+            "SELECT video_id FROM history_text WHERE history_text MATCH ?1
+             ORDER BY watched_at DESC, rowid LIMIT ?2",
+        )?;
+        st.query_map(params![literal, limit as i64], |row| row.get(0))?.collect()
+    }
+}
+
+fn indexed_history(source: &Connection, query: &str, limit: usize) -> Option<Vec<HistoryEntry>> {
+    static INDEX: Mutex<Option<HistoryIndex>> = parking_lot::const_mutex(None);
+    let generation = history_generation();
+    let ids = {
+        let mut index = INDEX.lock();
+        if index.as_ref().is_none_or(|i| i.generation != generation) {
+            *index = Some(HistoryIndex::build(source, generation).ok()?);
+        }
+        index.as_ref()?.matches(query, limit).ok()?
+    };
+    let mut read = source.prepare_cached("SELECT json, watched_at, progress, duration FROM history WHERE video_id=?1").ok()?;
+    let mut entries = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row = read.query_row([id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        }).optional().ok()?;
+        if let Some((json, watched_at, progress, duration)) = row {
+            if let Ok(video) = serde_json::from_str(&json) {
+                entries.push(HistoryEntry { video, watched_at, progress, duration });
+            }
+        }
+    }
+    Some(entries)
+}
+
+#[cfg(test)]
+mod history_index_tests {
+    use super::*;
+
+    #[test]
+    fn trigram_search_matches_unicode_and_literal_quotes_in_watch_order() {
+        let source = Connection::open_in_memory().unwrap();
+        source.execute_batch(TABLES).unwrap();
+        for (id, title, channel, when) in [
+            ("recent", "A \"ПРИВЕТ\" title", "", 3),
+            ("older", "", "Channel: \"Привет\"", 2),
+            ("other", "ПРИВЕТ without quotes", "", 1),
+        ] {
+            let json = serde_json::to_string(&VideoItem {
+                id: id.into(), title: title.into(), channel_name: channel.into(), ..Default::default()
+            }).unwrap();
+            source.execute("INSERT INTO history(video_id, json, watched_at) VALUES (?1, ?2, ?3)",
+                params![id, json, when]).unwrap();
+        }
+        let index = HistoryIndex::build(&source, 0).unwrap();
+        assert_eq!(index.matches("\"привет\"", 10).unwrap(), ["recent", "older"]);
+        assert_eq!(index.matches("риве", 2).unwrap(), ["recent", "older"]);
+    }
+}
+
 /// video_id -> (progress, duration)
 pub fn progress_map() -> HashMap<String, (f64, f64)> {
-    let conn = db().lock();
+    let Ok(conn) = read_connection() else { return HashMap::new() };
     let Ok(mut st) = conn.prepare("SELECT video_id, progress, duration FROM history") else {
         return HashMap::new();
     };
@@ -1054,7 +1184,9 @@ pub fn history_merge_remote(
     if history_recording_revision() != Some(recording_revision) {
         return Ok(());
     }
-    merge_remote_history(&mut db().lock(), &account.to_string(), entries, protected_video, requested_at, offset)
+    merge_remote_history(&mut db().lock(), &account.to_string(), entries, protected_video, requested_at, offset)?;
+    history_changed();
+    Ok(())
 }
 
 fn merge_remote_history(
@@ -1136,6 +1268,7 @@ pub(crate) fn try_history_remove(video_id: &str) -> Result<()> {
     )?;
     tx.execute("DELETE FROM history WHERE video_id=?1", [video_id])?;
     tx.commit()?;
+    history_changed();
     Ok(())
 }
 
@@ -1151,6 +1284,7 @@ pub fn history_clear() {
         )?;
         tx.execute("DELETE FROM history", [])?;
         tx.commit()?;
+        history_changed();
         Ok(())
     })();
     if let Err(error) = result {
@@ -1253,7 +1387,14 @@ pub fn search_history_add(q: &str) {
 
 pub fn search_history(prefix: &str, limit: usize) -> Vec<String> {
     let conn = db().lock();
-    let Ok(mut st) = conn.prepare("SELECT query FROM search_history WHERE query LIKE ?1 ESCAPE '\\' ORDER BY at DESC LIMIT ?2") else {
+    if prefix.is_empty() {
+        let Ok(mut st) = conn.prepare_cached("SELECT query FROM search_history ORDER BY at DESC LIMIT ?1") else {
+            return Vec::new();
+        };
+        return st.query_map([limit as i64], |r| r.get(0))
+            .map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default();
+    }
+    let Ok(mut st) = conn.prepare_cached("SELECT query FROM search_history WHERE query LIKE ?1 ESCAPE '\\' ORDER BY at DESC LIMIT ?2") else {
         return Vec::new();
     };
     let escaped = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
@@ -1346,7 +1487,7 @@ pub fn playlist_delete(id: i64) {
 }
 
 pub fn playlist_items(id: i64) -> Vec<VideoItem> {
-    let conn = db().lock();
+    let Ok(conn) = read_connection() else { return Vec::new() };
     let Ok(mut st) = conn.prepare("SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY position") else {
         return Vec::new();
     };
