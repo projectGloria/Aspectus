@@ -18,5 +18,5 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $env:GLORIA_TOOL_DIR.TrimEnd('\', '/')
 Set-Location -LiteralPath $RepoRoot
 
-& cargo run --manifest-path Cargo.toml --bin aspectus -- @args
+& cargo run --manifest-path Cargo.toml --bin Aspectus -- @args
 exit $LASTEXITCODE

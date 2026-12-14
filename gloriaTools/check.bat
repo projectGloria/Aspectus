@@ -62,6 +62,8 @@ Invoke-Step 'Version manifest sync' {
 	if ($uniq.Count -ne 1 -or $uniq[0] -eq '<missing>') { throw 'Version mismatch across manifests!' }
 }
 
+Invoke-Step 'GloriaSetup manifest check' { & npx --yes gloria-setup@latest --check --manifest gloria.toml }
+
 $brainBat = if (Test-Path -LiteralPath (Join-Path $RepoRoot 'install-brain.bat')) { Join-Path $RepoRoot 'install-brain.bat' } elseif (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.brain\install-brain.bat')) { Join-Path $env:USERPROFILE '.brain\install-brain.bat' } else { $null }
 if ($brainBat) { Invoke-Step 'Brain sync check' { & $brainBat check . } }
 
