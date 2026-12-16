@@ -285,31 +285,6 @@ fn append_channel_page(items: &mut Vec<Item>, mut page: Page, consumed_tokens: &
     page.continuation.filter(|token| !token.is_empty() && !consumed_tokens.contains(token))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[::core::prelude::v1::test]
-    fn channel_pagination_keeps_new_items_and_stops_on_repeated_tokens() {
-        let video = |id: &str| Item::Video(VideoItem { id: id.into(), ..Default::default() });
-        let mut items = vec![video("first")];
-        let consumed = HashSet::from(["first-cursor".into(), "current-cursor".into()]);
-        let page = Page {
-            items: vec![video("first"), video("second"), video("second")],
-            continuation: Some("first-cursor".into()),
-        };
-        assert_eq!(append_channel_page(&mut items, page, &consumed), None);
-        assert_eq!(items, vec![video("first"), video("second")]);
-
-        let page = Page { items: vec![video("third")], continuation: Some("new-cursor".into()) };
-        assert_eq!(append_channel_page(&mut items, page, &consumed).as_deref(), Some("new-cursor"));
-
-        let page = Page { items: vec![video("third")], continuation: Some("unused-cursor".into()) };
-        assert_eq!(append_channel_page(&mut items, page, &consumed), None);
-        assert_eq!(items, vec![video("first"), video("second"), video("third")]);
-    }
-}
-
 impl ChannelPage {
     fn render_header(&self, d: &ChannelPage0, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
@@ -573,5 +548,30 @@ impl Render for ChannelPage {
             div().flex().justify_center().px_6().child(div().w(width).child(row)).into_any_element()
         }).absolute().inset_0();
         scroll_viewport("ch-scroll", &scroll, content, window, cx).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn channel_pagination_keeps_new_items_and_stops_on_repeated_tokens() {
+        let video = |id: &str| Item::Video(VideoItem { id: id.into(), ..Default::default() });
+        let mut items = vec![video("first")];
+        let consumed = HashSet::from(["first-cursor".into(), "current-cursor".into()]);
+        let page = Page {
+            items: vec![video("first"), video("second"), video("second")],
+            continuation: Some("first-cursor".into()),
+        };
+        assert_eq!(append_channel_page(&mut items, page, &consumed), None);
+        assert_eq!(items, vec![video("first"), video("second")]);
+
+        let page = Page { items: vec![video("third")], continuation: Some("new-cursor".into()) };
+        assert_eq!(append_channel_page(&mut items, page, &consumed).as_deref(), Some("new-cursor"));
+
+        let page = Page { items: vec![video("third")], continuation: Some("unused-cursor".into()) };
+        assert_eq!(append_channel_page(&mut items, page, &consumed), None);
+        assert_eq!(items, vec![video("first"), video("second"), video("third")]);
     }
 }

@@ -94,11 +94,7 @@ fn proxy() -> Option<&'static Proxy> {
                 }
             })
             .ok()?;
-        let token = {
-            use rand::Rng;
-            let mut rng = rand::rng();
-            (0..24).map(|_| format!("{:02x}", rng.random::<u8>())).collect()
-        };
+        let token = crate::links::new_secret(24);
         Some(Proxy { port, token, streams: Mutex::new(HashMap::new()), next: Mutex::new(0) })
     })
     .as_ref()
@@ -115,7 +111,7 @@ impl Proxy {
 fn strip_token<'a>(path: &'a str, token: &str) -> Option<&'a str> {
     let rest = path.strip_prefix('/')?;
     let given = rest.get(..token.len())?;
-    let same = given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    let same = crate::links::secret_eq(given, token);
     let rest = &rest[token.len()..];
     (same && rest.starts_with('/')).then_some(rest)
 }
@@ -461,9 +457,9 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
         }
-        if let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call() {
-            if r.status().as_u16() < 400 {
-                if let Ok(body) = r.body_mut().with_config().limit(16 << 20).read_to_string() {
+        if let Ok(mut r) = agent().get(url).header("User-Agent", crate::api::http::BROWSER_UA).call()
+            && r.status().as_u16() < 400
+                && let Ok(body) = r.body_mut().with_config().limit(16 << 20).read_to_string() {
                     let body: Arc<str> = body.into();
                     if body.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
                         remember_vod_playlist(url, body.clone());
@@ -471,8 +467,6 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
                     text = Some(body);
                     break;
                 }
-            }
-        }
     }
     let Some(text) = text else {
         conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
@@ -491,8 +485,8 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
 
 /// Plain pass-through (HLS segments): forwards the request and streams the reply.
 fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool) -> std::io::Result<()> {
-    if matches!(range, None | Some((0, None))) && !head_only {
-        if let Some((body, mime)) = take_opening(url) {
+    if matches!(range, None | Some((0, None))) && !head_only
+        && let Some((body, mime)) = take_opening(url) {
             let mime = sanitize_header_val(&mime);
             write!(
                 conn,
@@ -502,7 +496,6 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
             conn.write_all(&body)?;
             return conn.flush();
         }
-    }
     if let Some(media) = super::shorts_preload::cached(url) {
         let total = media.total;
         let (start, end) = range.unwrap_or((0, None));
@@ -684,16 +677,14 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             return Ok(());
         }
         let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("range:") {
-            if let Some(spec) = v.trim().strip_prefix("bytes=") {
-                if !spec.contains(',') {
+        if let Some(v) = lower.strip_prefix("range:")
+            && let Some(spec) = v.trim().strip_prefix("bytes=")
+                && !spec.contains(',') {
                     let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
                     if let Ok(a) = a.trim().parse::<u64>() {
                         range = Some((a, b.trim().parse::<u64>().ok()));
                     }
                 }
-            }
-        }
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -746,11 +737,10 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     let cached = super::shorts_preload::cached(&url);
     if len.is_none() {
         len = cached.as_ref().map(|m| m.total).or_else(|| probe_len(&url));
-        if let (Some(id), Some(l)) = (id, len) {
-            if let Some(e) = p.streams.lock().get_mut(&id) {
+        if let (Some(id), Some(l)) = (id, len)
+            && let Some(e) = p.streams.lock().get_mut(&id) {
                 e.len = Some(l);
             }
-        }
     }
     let Some(total) = len else {
         conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
@@ -817,11 +807,10 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                             .ok().map(|task| (start, task));
                     }
                     let mut body = r.into_body().into_reader();
-                    if upstream_status == 200 && pos > 0 {
-                        if std::io::copy(&mut (&mut body).take(pos), &mut std::io::sink())? < pos {
+                    if upstream_status == 200 && pos > 0
+                        && std::io::copy(&mut (&mut body).take(pos), &mut std::io::sink())? < pos {
                             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short 200 skip"));
                         }
-                    }
                     loop {
                         let remaining = (end - pos + 1) as usize;
                         if remaining == 0 {
@@ -890,6 +879,7 @@ enum Slot {
     Failed,
 }
 
+#[derive(Default)]
 struct Opening {
     /// bumps with every new video so late downloads of the previous one are dropped
     generation: u64,
@@ -898,11 +888,6 @@ struct Opening {
     created_at: Option<std::time::Instant>,
 }
 
-impl Default for Opening {
-    fn default() -> Self {
-        Self { generation: 0, slots: HashMap::new(), bytes: 0, created_at: None }
-    }
-}
 
 struct SlotFinishGuard {
     generation: u64,
@@ -1280,7 +1265,7 @@ mod live_proxy_tests {
     #[ignore = "network, ~45 s"]
     fn hls_segment_survives_a_paused_reader() {
         let (id, master) = hls_4k_master();
-        let variant = text(&master).lines().filter(|l| l.contains("/h/")).last().expect("variant").to_string();
+        let variant = text(&master).lines().rfind(|l| l.contains("/h/")).expect("variant").to_string();
         let seg = text(&variant).lines().filter(|l| l.contains("/p/")).nth(3).expect("segment").to_string();
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
         let full = agent.get(&seg).call().unwrap().body_mut().with_config().limit(256 << 20).read_to_vec().unwrap();

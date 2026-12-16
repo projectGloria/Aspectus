@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// GPUI callbacks are typed as `Rc<dyn Fn(&mut Window, &mut App)>` and the like; spelling
+// each one as a named alias would only move the type somewhere else.
+#![allow(clippy::type_complexity)]
 mod api;
 mod assets;
+mod crash;
 mod downloads;
 mod feed;
 mod i18n;
@@ -82,16 +86,18 @@ pub(crate) fn flush_watch_history(cx: &mut App) {
     cx.set_global(WatchHistoryFlushed);
     player::controller::player(cx).update(cx, |p, _| p.finish_playback_history());
     store::flush_history_progress();
+    store::flush_settings();
     // The network worker does not depend on the UI thread. GPUI only allows
     // 200 ms for async quit handlers, so wait here with a bounded exit delay.
-    if let Some(pending) = api::web::pending_reports() {
-        if pending.recv_timeout(std::time::Duration::from_secs(2)).is_err() {
+    if let Some(pending) = api::web::pending_reports()
+        && pending.recv_timeout(std::time::Duration::from_secs(2)).is_err() {
             eprintln!("aspectus: YouTube watch reports did not finish before exit");
         }
-    }
 }
 
 fn main() {
+    crash::install_panic_hook();
+    crash::install_native_crash_log();
     perf::mark("main");
     // the local stream proxy must never be reached through the user's proxy
     // SAFETY: set before any other thread starts
@@ -170,7 +176,7 @@ fn main() {
                 cx.spawn(async move |cx| {
                     use futures::StreamExt;
                     while let Some(arg) = rx.next().await {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let pip = ui::pip::handle(cx);
                             let Some(main) = cx.windows().into_iter().find(|w| Some(*w) != pip)
                             else {

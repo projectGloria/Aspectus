@@ -115,8 +115,8 @@ pub(crate) fn begin_window_move(window: &Window) {
         }
         const WM_NCLBUTTONDOWN: u32 = 0x00A1;
         const HTCAPTION: usize = 2;
-        if let Ok(h) = HasWindowHandle::window_handle(window) {
-            if let RawWindowHandle::Win32(w) = h.as_raw() {
+        if let Ok(h) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(w) = h.as_raw() {
                 // SAFETY: plain Win32 calls on a live window owned by this process
                 unsafe {
                     let mut p = Pt { x: 0, y: 0 };
@@ -127,7 +127,6 @@ pub(crate) fn begin_window_move(window: &Window) {
                     }
                 }
             }
-        }
     }
     #[cfg(not(windows))]
     window.start_window_move();

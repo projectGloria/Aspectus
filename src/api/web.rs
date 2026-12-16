@@ -32,6 +32,11 @@ struct Session {
     page_id: Option<String>,
     #[serde(default)]
     history_key: Option<u64>,
+    #[serde(default)]
+    handle: Option<String>,
+    /// The account's profile picture.
+    #[serde(default)]
+    avatar: Option<String>,
     #[serde(skip)]
     identity: Arc<()>,
 }
@@ -64,9 +69,29 @@ pub fn connected() -> bool {
     session().lock().is_some()
 }
 
-/// The account name the browser session belongs to.
-pub fn account_name() -> Option<String> {
-    session().lock().as_ref().and_then(|s| s.account.clone())
+/// The account the browser session belongs to: its name, handle and picture.
+pub fn account() -> Option<super::auth::Account> {
+    let s = session().lock();
+    let s = s.as_ref()?;
+    Some(super::auth::Account { name: s.account.clone()?, handle: s.handle.clone(), avatar: s.avatar.clone() })
+}
+
+/// Fills in the handle and picture of a session saved before they were kept.
+/// Blocking; does nothing when they are known or nobody is signed in.
+pub fn refresh_account() -> Result<()> {
+    let Some(current) = active_session().filter(|s| s.avatar.is_none()) else { return Ok(()) };
+    let info = fetch_account(&current)?;
+    let mut s = session().lock();
+    // only if the same sign-in is still there
+    if let Some(active) = s.as_ref().filter(|s| Arc::ptr_eq(&s.identity, &current.identity)) {
+        let mut updated = Session::clone(active);
+        updated.account = Some(info.name);
+        updated.handle = info.handle;
+        updated.avatar = info.avatar;
+        save(Some(&updated));
+        *s = Some(Arc::new(updated));
+    }
+    Ok(())
 }
 
 pub fn disconnect() {
@@ -81,8 +106,11 @@ fn connect(cookies: BTreeMap<String, String>, page_id: Option<String>) -> Result
         return Err(anyhow!("These cookies aren't from a signed-in YouTube session."));
     }
     let mut candidate = Session { cookies, page_id, history_key: Some(rand::random()), ..Default::default() };
-    let name = fetch_account_name(&candidate).context("YouTube didn't accept the session")?;
-    candidate.account = Some(name.clone());
+    let info = fetch_account(&candidate).context("YouTube didn't accept the session")?;
+    let name = info.name.clone();
+    candidate.account = Some(info.name);
+    candidate.handle = info.handle;
+    candidate.avatar = info.avatar;
     let mut s = session().lock();
     save(Some(&candidate));
     *s = Some(Arc::new(candidate));
@@ -230,12 +258,14 @@ fn add_page_id<'a>(headers: &mut Vec<(&'static str, &'a str)>, session: &'a Sess
     }
 }
 
-fn fetch_account_name(session: &Session) -> Result<String> {
+fn fetch_account(session: &Session) -> Result<super::auth::Account> {
     let r = web_call_with_session(session, "account/account_menu", json!({}))?;
     let header = crate::api::json::find(&r, "activeAccountHeaderRenderer").ok_or_else(|| anyhow!("not signed in"))?;
     let name = header.get("accountName").map(crate::api::json::text).filter(|s| !s.is_empty());
     let handle = header.get("channelHandle").map(crate::api::json::text).filter(|s| !s.is_empty());
-    name.or(handle).ok_or_else(|| anyhow!("not signed in"))
+    let avatar = header.get("accountPhoto").and_then(crate::api::json::best_thumb);
+    let name = name.or_else(|| handle.clone()).ok_or_else(|| anyhow!("not signed in"))?;
+    Ok(super::auth::Account { name, handle, avatar })
 }
 
 fn active_session() -> Option<Arc<Session>> {
@@ -261,7 +291,8 @@ impl HistorySession {
 
     pub(super) fn if_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         let active = session().lock();
-        active.as_ref().filter(|s| Arc::ptr_eq(s, &self.0)).map(|_| f())
+        // by identity: filling in the account's picture replaces the session, not the sign-in
+        active.as_ref().filter(|s| Arc::ptr_eq(&s.identity, &self.0.identity)).map(|_| f())
     }
 
     pub(super) fn call(&self, endpoint: &str, body: Value) -> Result<Value> {
@@ -298,10 +329,62 @@ pub fn browse_continue(token: &str) -> Result<crate::api::types::Page> {
 
 // ───────────── sign-in through a browser ─────────────
 
-/// Chromium-based browsers the sign-in can use, most likely first.
+/// The name of a Chromium-based browser from its executable's file name; None for
+/// browsers the sign-in can't drive (Firefox and others without Chrome's DevTools).
+fn chromium_browser_name(exe: &std::path::Path) -> Option<&'static str> {
+    let file = exe.file_name()?.to_str()?.to_ascii_lowercase();
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    Some(match file.as_str() {
+        "brave.exe" => "Brave",
+        "msedge.exe" => "Microsoft Edge",
+        "vivaldi.exe" => "Vivaldi",
+        "chrome.exe" if lower.contains("chromium") => "Chromium",
+        "chrome.exe" => "Google Chrome",
+        _ => return None,
+    })
+}
+
+/// The executable in a Windows open command such as `"C:\…\brave.exe" --single-argument %1`.
+fn exe_from_command(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    let exe = match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => command.split_whitespace().next()?,
+    };
+    (!exe.is_empty()).then(|| PathBuf::from(exe))
+}
+
+/// The user's default web browser (the https handler), read from the registry.
+#[cfg(windows)]
+fn default_browser_exe() -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::{HSTRING, PCWSTR};
+    fn read(root: HKEY, key: &str, value: &str) -> Option<String> {
+        let (key, value) = (HSTRING::from(key), HSTRING::from(value));
+        let value = if value.is_empty() { PCWSTR::null() } else { PCWSTR(value.as_ptr()) };
+        let mut bytes = 0u32;
+        // SAFETY: the first call only asks for the size; the second writes at most `bytes`
+        unsafe {
+            RegGetValueW(root, &key, value, RRF_RT_REG_SZ, None, None, Some(&mut bytes)).ok().ok()?;
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            RegGetValueW(root, &key, value, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut bytes)).ok().ok()?;
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        }
+    }
+    let prog_id = read(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice", "ProgId")?;
+    exe_from_command(&read(HKEY_CLASSES_ROOT, &format!(r"{prog_id}\shell\open\command"), "")?)
+}
+
+/// Chromium-based browsers the sign-in can use: the default browser when it is one,
+/// otherwise the first installed of the usual ones.
 fn find_browser() -> Option<(String, PathBuf)> {
     #[cfg(windows)]
     {
+        if let Some(exe) = default_browser_exe().filter(|exe| exe.is_file())
+            && let Some(name) = chromium_browser_name(&exe) {
+                return Some((name.to_string(), exe));
+            }
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -427,11 +510,10 @@ impl Cdp {
                 if buf.last() == Some(&0) {
                     buf.pop();
                 }
-                if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-                    if tx.send(v).is_err() {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf)
+                    && tx.send(v).is_err() {
                         break;
                     }
-                }
                 buf.clear();
             }
         })?;
@@ -639,9 +721,43 @@ fn wait_for_browser_exit(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Whether the user has signed in to YouTube in the profile. While the browser runs
+/// it locks its cookie file on Windows, so the browsing history, which stays
+/// readable, tells instead.
+fn profile_has_login(profile: &std::path::Path) -> bool {
+    profile_cookies_signed_in(profile) || history_shows_sign_in(profile)
+}
+
+/// Whether the profile's history has a page Google only sends the browser to after
+/// a successful sign-in. Before that, these addresses appear only as parameters of
+/// Google's sign-in pages, never at the start of a visited address.
+fn history_shows_sign_in(profile: &std::path::Path) -> bool {
+    let history = profile.join("Default").join("History");
+    if !history.is_file() {
+        return false;
+    }
+    // a copy, as the browser may be writing the original
+    let copy = profile.join("aspectus-history-probe");
+    let found = std::fs::copy(&history, &copy).is_ok() && history_has_sign_in(&copy);
+    let _ = std::fs::remove_file(&copy);
+    found
+}
+
+fn history_has_sign_in(path: &std::path::Path) -> bool {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(db) = rusqlite::Connection::open_with_flags(path, flags) else { return false };
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM urls WHERE url LIKE 'https://www.youtube.com/signin?%action_handle_signin%'
+                                           OR url LIKE 'https://accounts.youtube.com/accounts/SetSID%')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 /// Whether the profile's cookie store holds a signed-in YouTube session. Only the
 /// cookie names are read; the values stay encrypted on disk.
-fn profile_has_login(profile: &std::path::Path) -> bool {
+fn profile_cookies_signed_in(profile: &std::path::Path) -> bool {
     ["Default/Network/Cookies", "Default/Cookies"].iter().any(|file| {
         let path = profile.join(file);
         if !path.is_file() {
@@ -682,14 +798,13 @@ fn read_signed_in_profile(exe: &std::path::Path, profile: &std::path::Path, canc
         if let Ok(Some(_)) = child.try_wait() {
             break Err(anyhow!("The browser closed before the sign-in could be read."));
         }
-        if found.is_none() {
-            if let Ok(list) = cdp.cookies() {
+        if found.is_none()
+            && let Ok(list) = cdp.cookies() {
                 let cookies = youtube_cookies(&list);
                 if has_login(&cookies) && cookies.contains_key("LOGIN_INFO") {
                     found = Some(cookies);
                 }
             }
-        }
         if let Some(cookies) = &found {
             // the channel picked in the window; the account's default if the page won't say
             match cdp.selected_page_id() {
@@ -716,6 +831,40 @@ mod sign_in_cookie_tests {
         assert!(super::cookie_names_signed_in(&names(&["LOGIN_INFO", "__Secure-3PAPISID", "__Secure-3PSID"])));
         assert!(!super::cookie_names_signed_in(&names(&["SAPISID", "SID"])));
         assert!(!super::cookie_names_signed_in(&names(&["LOGIN_INFO", "PREF", "VISITOR_INFO1_LIVE"])));
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn history_with(urls: &[&str]) -> (TempDir, std::path::PathBuf) {
+        let dir = TempDir(std::env::temp_dir().join(format!("aspectus-history-test-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("History");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("CREATE TABLE urls (id INTEGER PRIMARY KEY, url LONGVARCHAR)", []).unwrap();
+        for url in urls {
+            db.execute("INSERT INTO urls (url) VALUES (?1)", [url]).unwrap();
+        }
+        (dir, path)
+    }
+
+    #[test]
+    fn history_tells_a_finished_sign_in_from_the_sign_in_page() {
+        // what a fresh profile records just by opening the sign-in page
+        let (_dir, before) = history_with(&[
+            super::SIGN_IN_URL,
+            "https://accounts.google.com/v3/signin/identifier?continue=https://www.youtube.com/signin?action_handle_signin%3Dtrue%26app%3Ddesktop&passive=true",
+        ]);
+        assert!(!super::history_has_sign_in(&before));
+        let (_dir, after) = history_with(&["https://www.youtube.com/signin?action_handle_signin=true&app=desktop&next=https%3A%2F%2Fwww.youtube.com%2F"]);
+        assert!(super::history_has_sign_in(&after));
+        let (_dir, set_sid) = history_with(&["https://accounts.youtube.com/accounts/SetSID?ssdc=1&sidt=x"]);
+        assert!(super::history_has_sign_in(&set_sid));
+        assert!(!super::history_has_sign_in(std::path::Path::new("no such history")));
     }
 }
 
@@ -833,5 +982,36 @@ mod devtools_pipe_tests {
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&profile);
         assert!(ok.is_some(), "no reply over the DevTools pipe");
+    }
+}
+
+#[cfg(test)]
+mod default_browser_tests {
+    use super::{chromium_browser_name, exe_from_command};
+    use std::path::Path;
+
+    #[test]
+    fn reads_the_executable_from_an_open_command() {
+        assert_eq!(
+            exe_from_command(r#""C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe" --single-argument %1"#).unwrap(),
+            Path::new(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe")
+        );
+        assert_eq!(exe_from_command(r"C:\x\msedge.exe %1").unwrap(), Path::new(r"C:\x\msedge.exe"));
+        assert!(exe_from_command("  ").is_none());
+    }
+
+    #[test]
+    fn only_chromium_browsers_are_used() {
+        assert_eq!(chromium_browser_name(Path::new(r"C:\B\Brave.exe")), Some("Brave"));
+        assert_eq!(chromium_browser_name(Path::new(r"C:\Users\me\AppData\Local\Chromium\Application\chrome.exe")), Some("Chromium"));
+        assert_eq!(chromium_browser_name(Path::new(r"C:\Google\Chrome\Application\chrome.exe")), Some("Google Chrome"));
+        assert_eq!(chromium_browser_name(Path::new(r"C:\Mozilla Firefox\firefox.exe")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads this PC's default browser"]
+    fn shows_this_pcs_default_browser() {
+        eprintln!("{:?} -> {:?}", super::default_browser_exe(), super::find_browser());
     }
 }

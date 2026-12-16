@@ -316,13 +316,12 @@ pub(crate) fn tokenize(text: &str) -> Vec<(std::ops::Range<usize>, Token)> {
         if at_word_start && bytes[i].is_ascii_digit() {
             let end = rest.find(|c: char| !(c.is_ascii_digit() || c == ':')).unwrap_or(rest.len());
             let cand = &rest[..end];
-            if cand.contains(':') && !cand.ends_with(':') && cand.split(':').count() <= 3 && cand.split(':').skip(1).all(|p| p.len() == 2) {
-                if let Some(secs) = crate::api::json::parse_duration(cand) {
+            if cand.contains(':') && !cand.ends_with(':') && cand.split(':').count() <= 3 && cand.split(':').skip(1).all(|p| p.len() == 2)
+                && let Some(secs) = crate::api::json::parse_duration(cand) {
                     out.push((i..i + end, Token::Time(secs as f64)));
                     i += end;
                     continue;
                 }
-            }
         }
         if at_word_start && (bytes[i] == b'#' || bytes[i] == b'@') && rest.len() > 1 {
             let end = rest[1..]
@@ -412,7 +411,7 @@ fn open_link(url: &str, window: &mut Window, cx: &mut App) {
         let url = format!("https://www.youtube.com/{}", crate::api::http::urldecode(h));
         cx.spawn(async move |cx| {
             if let Ok(crate::api::innertube::ResolvedUrl::Channel(id)) = blocking(move || crate::api::innertube::resolve_url(&url)).await {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     if let Some(w) = cx.active_window() {
                         let _ = w.update(cx, |_, window, cx| crate::ui::app::navigate(crate::ui::app::Route::Channel(id), window, cx));
                     }
@@ -601,6 +600,11 @@ pub fn comment_body(id: impl Into<SharedString>, c: &crate::api::types::Comment,
         .into_any_element()
 }
 
+/// First timestamp ("1:23", "1:02:03") mentioned in a text, in seconds.
+pub fn first_timestamp(text: &str) -> Option<f64> {
+    tokenize(text).into_iter().find_map(|(_, t)| if let Token::Time(s) = t { Some(s) } else { None })
+}
+
 #[cfg(test)]
 mod clamp_tests {
     use super::{DescriptionLink, clamp_text, rich_text_tokens, to_markdown};
@@ -633,9 +637,4 @@ b…"));
         assert!(md.contains(r"[\#Playlist](<https://www.youtube.com/playlist?list=PLExample>)"));
         assert!(!md.contains("PLOutside"));
     }
-}
-
-/// First timestamp ("1:23", "1:02:03") mentioned in a text, in seconds.
-pub fn first_timestamp(text: &str) -> Option<f64> {
-    tokenize(text).into_iter().find_map(|(_, t)| if let Token::Time(s) = t { Some(s) } else { None })
 }

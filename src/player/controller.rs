@@ -171,12 +171,11 @@ pub fn enqueue(v: VideoItem, cx: &mut App) {
             p.queue_pos = Some(p.queue.len() - 1);
             p.play(v, None, cx);
         } else {
-            if p.queue.is_empty() {
-                if let Some(cur) = p.video.clone() {
+            if p.queue.is_empty()
+                && let Some(cur) = p.video.clone() {
                     Arc::make_mut(&mut p.queue).push(cur);
                     p.queue_pos = Some(0);
                 }
-            }
             Arc::make_mut(&mut p.queue).push(v);
         }
         cx.notify();
@@ -491,11 +490,10 @@ impl Player {
 
     /// Moves captions up (over the controls) or back down; a no-op when unchanged.
     pub fn set_caption_margin(&self, margin: u32) {
-        if self.caption_margin.replace(margin) != margin {
-            if let Some(mpv) = &self.mpv {
+        if self.caption_margin.replace(margin) != margin
+            && let Some(mpv) = &self.mpv {
                 mpv.set("sub-margin-y", &margin.to_string());
             }
-        }
     }
 
     pub fn mpv(&self) -> Option<Arc<Mpv>> {
@@ -514,11 +512,10 @@ impl Player {
         match ev {
             MpvEvent::Frame => {
                 if !self.foreground && !self.in_pip {
-                    if let Some(mpv) = &self.mpv {
-                        if let Some(frame) = mpv.take_frame() {
+                    if let Some(mpv) = &self.mpv
+                        && let Some(frame) = mpv.take_frame() {
                             mpv.recycle_frame(frame);
                         }
-                    }
                     return;
                 }
                 let t0 = crate::perf::on().then(std::time::Instant::now);
@@ -528,8 +525,8 @@ impl Player {
                         crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64);
                     }
                 });
-                if let Some(m) = &self.mpv {
-                    if let Some(f) = m.take_frame() {
+                if let Some(m) = &self.mpv
+                    && let Some(f) = m.take_frame() {
                         // A seek or reload can redraw an empty surface before
                         // the first decoded picture at the new position arrives.
                         if self.hold_picture == Some(f.picture_serial) {
@@ -538,17 +535,16 @@ impl Player {
                         }
                         self.hold_picture = None;
                         self.ambient_tick += 1;
-                        if self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode {
-                            if let Some(c) = average_color(&f.data, f.width, f.height) {
+                        if self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode
+                            && let Some(c) = average_color(&f.data, f.width, f.height) {
                                 let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.04).unwrap_or(true);
                                 if changed {
                                     self.ambient = Some(c);
                                     cx.emit(PlayerEvent::Ambient);
                                 }
                             }
-                        }
                         // a few looks a second are enough to follow the bars
-                        if self.ambient_tick % 10 == 0 && store::settings_snapshot().aspect_mode == "auto" {
+                        if self.ambient_tick.is_multiple_of(10) && store::settings_snapshot().aspect_mode == "auto" {
                             self.auto_crop.feed(super::aspect::detect_bars(&f.data, f.width, f.height));
                         }
                         if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) {
@@ -564,7 +560,6 @@ impl Player {
                             cx.notify();
                         }
                     }
-                }
             }
             MpvEvent::FileLoaded => {
                 if self.awaiting_streams {
@@ -597,8 +592,8 @@ impl Player {
                 if self.awaiting_streams {
                     return;
                 }
-                if let Some(e) = error {
-                    if self.video.is_some() {
+                if let Some(e) = error
+                    && self.video.is_some() {
                         if self.loading && !self.fallback_tried {
                             self.fallback_to_ytdlp(cx);
                         } else {
@@ -606,7 +601,6 @@ impl Player {
                             self.error = Some(tf!("Playback error: {0}", e));
                         }
                     }
-                }
                 if eof {
                     self.on_ended(cx);
                 }
@@ -725,12 +719,11 @@ impl Player {
             return;
         }
         self.finish_playback_history();
-        if let Some(pos) = self.queue_pos {
-            if pos + 1 < self.queue.len() {
+        if let Some(pos) = self.queue_pos
+            && pos + 1 < self.queue.len() {
                 self.play_queue_index(pos + 1, cx);
                 return;
             }
-        }
         cx.emit(PlayerEvent::Ended);
         self.sync_idle(cx);
     }
@@ -910,11 +903,10 @@ impl Player {
 
     fn on_time(&mut self, cx: &mut Context<Self>) {
         let t = self.time;
-        if !self.loading && !self.paused && !self.buffering && !self.eof {
-            if let Some(report) = &mut self.history_report {
+        if !self.loading && !self.paused && !self.buffering && !self.eof
+            && let Some(report) = &mut self.history_report {
                 report.start(t, self.duration);
             }
-        }
         // progress save
         if !self.loading && !self.eof && (t - self.last_progress_save).abs() >= 5.0 {
             self.save_progress(false);
@@ -980,7 +972,7 @@ impl Player {
                                         let (server, uuid, user) = (server.clone(), uuid.clone(), user.clone());
                                         cx.spawn(async move |cx| {
                                             let res = crate::ui::blocking(move || services::sponsor_vote(&server, &uuid, &user, up)).await;
-                                            let _ = cx.update(|cx| match res {
+                                            cx.update(|cx| match res {
                                                 Ok(()) => toast(cx, translate("Thanks for voting")),
                                                 Err(e) => toast(cx, tf!("Vote failed: {0}", e)),
                                             });
@@ -1013,13 +1005,12 @@ impl Player {
     }
 
     pub(crate) fn save_progress(&mut self, force: bool) {
-        if let Some(v) = &self.video {
-            if self.time > 0.0 || (force && (self.playback_ready || self.last_progress_save > 0.0 || self.eof)) {
+        if let Some(v) = &self.video
+            && (self.time > 0.0 || (force && (self.playback_ready || self.last_progress_save > 0.0 || self.eof))) {
                 // Preserve the final position without pausing navigation for disk I/O.
                 store::history_progress_queued(&v.id, self.time, self.duration, false);
                 self.last_progress_save = self.time;
             }
-        }
     }
 
     pub fn finish_playback_history(&mut self) {
@@ -1140,14 +1131,13 @@ impl Player {
                     None => None,
                 }
             });
-            if res.is_ok() {
-                if let Some(refresh) = refresh {
+            if res.is_ok()
+                && let Some(refresh) = refresh {
                     // Use fresher cross-device progress if it arrives shortly.
                     // A slow history endpoint must not hold up playback.
                     let limit = cx.background_executor().timer(std::time::Duration::from_millis(1200));
                     let _ = futures::future::select(refresh, Box::pin(limit)).await;
                 }
-            }
             let _ = this.update(cx, |p, cx| {
                 if p.load_serial != serial {
                     if let Some((Ok(mpv), _)) = engine {
@@ -1155,15 +1145,14 @@ impl Player {
                     }
                     return;
                 }
-                if let Some((created, events)) = engine {
-                    if !p.install_mpv(created, events, cx) {
+                if let Some((created, events)) = engine
+                    && !p.install_mpv(created, events, cx) {
                         p.awaiting_streams = false;
                         p.loading = false;
                         p.sync_idle(cx);
                         cx.notify();
                         return;
                     }
-                }
                 match res {
                     Ok(info) => {
                         let info = Arc::new(info);
@@ -1694,11 +1683,10 @@ impl Player {
     }
 
     pub fn set_paused(&mut self, p: bool, cx: &mut App) {
-        if !p && store::settings_snapshot().resume_playback {
-            if let Some(position) = self.updated_position_while_paused() {
+        if !p && store::settings_snapshot().resume_playback
+            && let Some(position) = self.updated_position_while_paused() {
                 self.seek_to(position);
             }
-        }
         if let Some(m) = &self.mpv {
             m.set_flag("pause", p);
         }
@@ -1721,11 +1709,10 @@ impl Player {
             return;
         }
         self.paused = paused;
-        if !self.loading {
-            if let Some(report) = &self.history_report {
+        if !self.loading
+            && let Some(report) = &self.history_report {
                 report.progress(self.time, !paused, true);
             }
-        }
         if paused && !self.loading {
             self.save_progress(true);
         }
@@ -1768,14 +1755,13 @@ impl Player {
     }
 
     fn set_seek_cache_target(&mut self, target: Option<(f64, f64)>) {
-        if self.seek_cache_target.is_some() != target.is_some() {
-            if let Some(mpv) = &self.mpv {
+        if self.seek_cache_target.is_some() != target.is_some()
+            && let Some(mpv) = &self.mpv {
                 // Write incoming packets to a temporary file while closing the gap.
                 // Their headers still use RAM even when the payload is on disk.
                 mpv.set("file-local-options/demuxer-max-back-bytes", if target.is_some() { "12MiB" } else { BACK_CACHE_SIZE });
                 mpv.set("file-local-options/cache-on-disk", if target.is_some() { "yes" } else { "no" });
             }
-        }
         self.seek_cache_target = target;
     }
 
@@ -1853,11 +1839,10 @@ impl Player {
     }
 
     pub fn end_boost(&mut self) {
-        if let Some(prev) = self.boost.take() {
-            if let Some(m) = &self.mpv {
+        if let Some(prev) = self.boost.take()
+            && let Some(m) = &self.mpv {
                 m.set_f64("speed", prev);
             }
-        }
     }
 
     pub fn set_speed(&mut self, s: f64) {
@@ -1868,11 +1853,10 @@ impl Player {
         if let Some(m) = &self.mpv {
             m.set_f64("speed", s);
         }
-        if store::settings_snapshot().remember_speed_per_channel {
-            if let Some(c) = &self.channel_id {
+        if store::settings_snapshot().remember_speed_per_channel
+            && let Some(c) = &self.channel_id {
                 store::set_channel_speed(c, s);
             }
-        }
     }
 
     pub fn step_speed(&mut self, increase: bool) {
@@ -2282,36 +2266,31 @@ pub fn pick_caption(info: &StreamInfo, pref: &str) -> Option<usize> {
         let text_lang = infer_caption_lang_from_text(info);
 
         // 1. Explicit original audio language from stream metadata
-        if let Some(orig) = info.original_language.as_deref() {
-            if let Some(i) = pick_for_lang(&info.captions, orig) {
+        if let Some(orig) = info.original_language.as_deref()
+            && let Some(i) = pick_for_lang(&info.captions, orig) {
                 // Guard against background-music misdetection: if `orig` only matched an auto (ASR)
                 // track while the video's title/description clearly matches a MANUAL caption track
                 // in a different language, prefer the manual track.
-                if info.captions[i].auto {
-                    if let Some(tl) = text_lang.as_deref() {
-                        if !lang_matches(orig, tl) {
-                            if let Some(manual_i) = info
+                if info.captions[i].auto
+                    && let Some(tl) = text_lang.as_deref()
+                        && !lang_matches(orig, tl)
+                            && let Some(manual_i) = info
                                 .captions
                                 .iter()
                                 .position(|c| !c.auto && lang_matches(&c.lang, tl))
                             {
                                 return Some(manual_i);
                             }
-                        }
-                    }
-                }
                 return Some(i);
             }
-        }
 
         // 2. When stream metadata doesn't specify an original language (most single-audio videos),
         // use title/description language matching BEFORE blindly trusting auto-generated ASR
         // (which YouTube often misdetects from background music).
-        if let Some(tl) = text_lang.as_deref() {
-            if let Some(i) = pick_for_lang(&info.captions, tl) {
+        if let Some(tl) = text_lang.as_deref()
+            && let Some(i) = pick_for_lang(&info.captions, tl) {
                 return Some(i);
             }
-        }
 
         // 3. Uploader / YouTube default caption track for the original audio track
         if let Some(i) = info.default_caption_index.filter(|&i| i < info.captions.len()) {
@@ -2324,11 +2303,9 @@ pub fn pick_caption(info: &StreamInfo, pref: &str) -> Option<usize> {
             .iter()
             .find(|c| c.auto && c.lang.ends_with("-orig"))
             .or_else(|| info.captions.iter().find(|c| c.auto))
-        {
-            if let Some(i) = pick_for_lang(&info.captions, &asr.lang) {
+            && let Some(i) = pick_for_lang(&info.captions, &asr.lang) {
                 return Some(i);
             }
-        }
 
         return Some(0);
     }

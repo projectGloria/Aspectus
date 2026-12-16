@@ -287,12 +287,11 @@ fn action_for(url: &str, video_id: &str) -> Option<Action> {
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
     // YouTube's redirect links wrap the real address in q=
-    if (host == "youtube.com" || host.ends_with(".youtube.com")) && parsed.path() == "/redirect" {
-        if let Some((_, q)) = parsed.query_pairs().find(|(k, _)| k == "q") {
+    if (host == "youtube.com" || host.ends_with(".youtube.com")) && parsed.path() == "/redirect"
+        && let Some((_, q)) = parsed.query_pairs().find(|(k, _)| k == "q") {
             let target = q.into_owned();
             return is_safe_web_url(&target).then_some(Action::Web(target));
         }
-    }
     let youtube = host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com");
     if !youtube {
         return Some(Action::Web(url));

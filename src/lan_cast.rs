@@ -1,3 +1,11 @@
+//! LAN cast: a small web form on this PC's private network address that a phone on
+//! the same network can send a YouTube link to.
+//!
+//! The form's URL carries a random secret and requests without it are answered 404.
+//! The page is plain HTTP (there is no certificate a phone would trust for a LAN
+//! address), so anyone who can watch the network traffic can read the secret while
+//! casting is on. What it allows is limited on purpose: it opens a YouTube video
+//! page and nothing else, and the server stops when casting is turned off.
 use crate::ui::app::{Route, navigate, restore_window, route_from_link};
 use futures::{StreamExt, channel::mpsc};
 use gpui_kit::{AnyWindowHandle, App, Global};
@@ -51,8 +59,7 @@ pub(crate) fn start(address: Ipv4Addr, window: AnyWindowHandle, cx: &mut App) ->
     anyhow::ensure!(address.is_private() || address.is_link_local(), "No private LAN address");
     let listener = TcpListener::bind((address, 0))?;
     listener.set_nonblocking(true)?;
-    let token: [u8; 24] = rand::random();
-    let secret = token.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let secret = crate::links::new_secret(24);
     let local = format!("http://{}/{}", listener.local_addr()?, secret);
     let stopped = Arc::new(AtomicBool::new(false));
     let shutdown = stopped.clone();
@@ -157,8 +164,7 @@ fn reply(mut socket: TcpStream, token: &str, accept: impl FnOnce(Route) -> bool)
     let method = parts.next().unwrap_or_default().to_string();
     let path = parts.next().unwrap_or_default();
     let expected = format!("/{token}");
-    let valid = path.len() == expected.len()
-        && path.bytes().zip(expected.bytes()).fold(0, |difference, (a, b)| difference | (a ^ b)) == 0;
+    let valid = crate::links::secret_eq(path, &expected);
     if !valid {
         return send(&mut socket, "404 Not Found", "Not found");
     }

@@ -36,7 +36,7 @@ rquickjs = "0.14"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # already in the tree through GPUI's Windows backend
-windows = { version = "0.62", features = ["Foundation", "Media", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Media", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev.package."*"]
 opt-level = 2
@@ -46,7 +46,8 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
+# unwind (the default), so catch_unwind in the worker pools and image decoder works
+# in release too: a panic in a background job must not end the app
 
 [profile.fast-release]
 inherits = "release"

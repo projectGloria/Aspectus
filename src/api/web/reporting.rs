@@ -12,11 +12,10 @@ use std::time::{Duration, Instant};
 /// The web player's `signatureTimestamp`, for player requests through a browser session.
 pub(in crate::api) fn sts() -> Option<u64> {
     static STS: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
-    if let Some((v, at)) = *STS.lock() {
-        if at.elapsed() < Duration::from_secs(6 * 3600) {
+    if let Some((v, at)) = *STS.lock()
+        && at.elapsed() < Duration::from_secs(6 * 3600) {
             return Some(v);
         }
-    }
     let api =
         String::from_utf8(http::get_bytes("https://www.youtube.com/iframe_api", &[]).ok()?).ok()?;
     let id: String = api
@@ -292,11 +291,10 @@ fn enabled(revision: u64) -> bool {
 }
 
 fn report(watch: &mut Watch, position: f64, playing: bool, final_report: bool) {
-    if watch.account.if_current(|| ()).is_some() && enabled(watch.recording_revision) {
-        if let Err(error) = watch.report(position, playing, final_report) {
+    if watch.account.if_current(|| ()).is_some() && enabled(watch.recording_revision)
+        && let Err(error) = watch.report(position, playing, final_report) {
             eprintln!("aspectus: YouTube watch progress failed: {error}");
         }
-    }
 }
 
 fn worker(rx: mpsc::Receiver<Event>) {
@@ -327,11 +325,10 @@ fn worker(rx: mpsc::Receiver<Event>) {
                         playback.last_start_attempt = Instant::now();
                     }
                 }
-                if let Some(watch) = &mut playback.watch {
-                    if force || watch.due() || playing != watch.playing {
+                if let Some(watch) = &mut playback.watch
+                    && (force || watch.due() || playing != watch.playing) {
                         report(watch, position, playing, false);
                     }
-                }
             }
             Event::Seek { serial, position } => {
                 if let Some(playback) = active.as_mut().filter(|p| p.start.serial == serial) {
@@ -342,11 +339,10 @@ fn worker(rx: mpsc::Receiver<Event>) {
                 }
             }
             Event::Stop { serial, position } => {
-                if active.as_ref().is_some_and(|p| p.start.serial == serial) {
-                    if let Some(mut watch) = active.take().and_then(|p| p.watch) {
+                if active.as_ref().is_some_and(|p| p.start.serial == serial)
+                    && let Some(mut watch) = active.take().and_then(|p| p.watch) {
                         report(&mut watch, position, false, true);
                     }
-                }
             }
             Event::Abandon { serial } => {
                 if active.as_ref().is_some_and(|p| p.start.serial == serial) {

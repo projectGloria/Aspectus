@@ -53,16 +53,15 @@ pub fn import_file(path: &Path) -> Result<ImportReport> {
             let get = |a: &str| -> Option<String> {
                 for quote in ['"', '\''] {
                     let needle = format!("{a}={quote}");
-                    if let Some(p) = part.find(&needle).map(|i| i + needle.len()) {
-                        if let Some(q) = part[p..].find(quote) {
+                    if let Some(p) = part.find(&needle).map(|i| i + needle.len())
+                        && let Some(q) = part[p..].find(quote) {
                             return Some(unescape_xml(&part[p..p + q]));
                         }
-                    }
                 }
                 None
             };
-            if let Some(url) = get("xmlUrl") {
-                if let Some(id) = url
+            if let Some(url) = get("xmlUrl")
+                && let Some(id) = url
                     .split("channel_id=")
                     .nth(1)
                     .map(|s| s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(24).collect::<String>())
@@ -72,7 +71,6 @@ pub fn import_file(path: &Path) -> Result<ImportReport> {
                     store::subscribe(&id, &name, None);
                     rep.subscriptions += 1;
                 }
-            }
         }
         return Ok(rep);
     }
@@ -175,8 +173,8 @@ fn import_json_value(v: &Value, rep: &mut ImportReport) -> Result<()> {
                 store::set_profile_channel(pid, c, true);
             }
         }
-        if let Some(s) = v.get("settings") {
-            if s.is_object() {
+        if let Some(s) = v.get("settings")
+            && s.is_object() {
                 // a backup from another version keeps every setting that still fits,
                 // except local executable/network/secret fields that must not be overwritten
                 let mut st = store::settings_from_value(s.clone());
@@ -190,7 +188,6 @@ fn import_json_value(v: &Value, rep: &mut ImportReport) -> Result<()> {
                     *cur = st;
                 });
             }
-        }
         return Ok(());
     }
     // NewPipe subscriptions (entries carry a channel "url"; a one-line FreeTube
@@ -310,15 +307,14 @@ fn import_freetube_line(v: &Value, rep: &mut ImportReport) {
         return;
     }
     // history entry
-    if v.get("timeWatched").is_some() {
-        if let Some(mut vi) = freetube_video(v) {
+    if v.get("timeWatched").is_some()
+        && let Some(mut vi) = freetube_video(v) {
             vi.views_text = v["viewCount"].as_u64().map(|c| format!("{} views", crate::api::json::compact_number(c)));
             store::history_add(&vi);
             let progress = v["watchProgress"].as_f64().unwrap_or(0.0);
             store::history_progress(&vi.id, progress, vi.duration_secs.unwrap_or(0) as f64);
             rep.history += 1;
         }
-    }
 }
 
 pub fn export_backup(path: &Path) -> Result<()> {
@@ -407,6 +403,17 @@ mod tests {
     #[test]
     fn backup_import_preserves_sensitive_local_settings() {
         let _ = store::playlists();
+        // this test points the proxy at a dead address; put the real settings back so
+        // networking tests running after it are not sent through that proxy
+        let before = store::settings_snapshot();
+        struct Restore(std::sync::Arc<store::Settings>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let saved = (*self.0).clone();
+                store::update_settings(|s| *s = saved);
+            }
+        }
+        let _restore = Restore(before);
         store::update_settings(|s| {
             s.ytdlp_path = "C:\\safe\\yt-dlp.exe".into();
             s.external_player = "C:\\safe\\vlc.exe".into();

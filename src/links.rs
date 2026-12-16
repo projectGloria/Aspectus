@@ -169,18 +169,28 @@ fn parse_request<'a>(line: &'a str, token: &str) -> Option<&'a str> {
     check_token(payload, token)
 }
 
-/// A random secret for the loopback link port.
-fn new_token() -> String {
+/// A random secret of `bytes` random bytes, as lowercase hex. The local servers (this
+/// link port, the stream proxy, LAN cast) put one in every request they accept.
+pub(crate) fn new_secret(bytes: usize) -> String {
     use rand::Rng;
     let mut rng = rand::rng();
-    (0..32).map(|_| format!("{:02x}", rng.random::<u8>())).collect()
+    (0..bytes).map(|_| format!("{:02x}", rng.random::<u8>())).collect()
+}
+
+/// Whether `given` is `secret`, compared in constant time (for equal lengths).
+pub(crate) fn secret_eq(given: &str, secret: &str) -> bool {
+    given.len() == secret.len() && given.bytes().zip(secret.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// A random secret for the loopback link port.
+fn new_token() -> String {
+    new_secret(32)
 }
 
 /// The link after "<token> " when the token matches (compared in constant time).
 fn check_token<'a>(rest: &'a str, token: &str) -> Option<&'a str> {
     let (given, arg) = rest.split_once(' ')?;
-    let same = given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-    same.then_some(arg)
+    secret_eq(given, token).then_some(arg)
 }
 
 #[cfg(test)]

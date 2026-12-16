@@ -407,18 +407,82 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     let prev_ipv4 = settings_snapshot().ipv4_only;
     let mut s = (*settings_snapshot()).clone();
     f(&mut s);
-    if let Err(e) = write_settings_file(&s) {
-        eprintln!("[store] failed to write settings.json: {e}");
-    }
-    let _ = save_setting_json("settings", &s);
     if prev_proxy != s.proxy || prev_ipv4 != s.ipv4_only {
         crate::api::streams::clear_cache();
     }
-    let mut current = settings_lock().write();
-    if current.history_enabled != s.history_enabled {
-        HISTORY_RECORDING_REVISION.fetch_add(1, Ordering::Relaxed);
+    let s = Arc::new(s);
+    {
+        let mut current = settings_lock().write();
+        if current.history_enabled != s.history_enabled {
+            HISTORY_RECORDING_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+        *current = s.clone();
     }
-    *current = Arc::new(s);
+    // Writing the file syncs it to disk, which can take a while: settings change from
+    // click handlers, so the write happens on a thread of its own.
+    settings_writer().queue(s);
+}
+
+/// Writes the newest settings to settings.json and the database in the background.
+/// Several quick changes collapse into one write of the latest copy.
+struct SettingsWriter {
+    /// (latest copy not yet written, number queued, number written)
+    state: Mutex<(Option<Arc<Settings>>, u64, u64)>,
+    changed: parking_lot::Condvar,
+}
+
+fn settings_writer() -> &'static SettingsWriter {
+    static WRITER: OnceLock<SettingsWriter> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("settings-writer".into()).spawn(|| {
+            let writer = settings_writer();
+            loop {
+                let (settings, seq) = {
+                    let mut state = writer.state.lock();
+                    while state.0.is_none() {
+                        writer.changed.wait(&mut state);
+                    }
+                    (state.0.take().unwrap_or_default(), state.1)
+                };
+                crate::crash::check("writing settings.json", write_settings_file(&settings));
+                crate::crash::check("saving settings to the database", save_setting_json("settings", &*settings));
+                writer.state.lock().2 = seq;
+                writer.changed.notify_all();
+            }
+        });
+        crate::crash::check("starting the settings writer", spawned);
+        SettingsWriter { state: Mutex::new((None, 0, 0)), changed: parking_lot::Condvar::new() }
+    })
+}
+
+impl SettingsWriter {
+    fn queue(&self, settings: Arc<Settings>) {
+        let mut state = self.state.lock();
+        state.0 = Some(settings);
+        state.1 += 1;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Waits (up to `limit`) until everything queued so far is on disk.
+    fn flush(&self, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        let mut state = self.state.lock();
+        let target = state.1;
+        while state.2 < target {
+            if self.changed.wait_until(&mut state, deadline).timed_out() {
+                return state.2 >= target;
+            }
+        }
+        true
+    }
+}
+
+/// Makes sure the latest settings are on disk; called before the app exits.
+pub fn flush_settings() {
+    if !settings_writer().flush(std::time::Duration::from_secs(2)) {
+        crate::crash::log("settings were not written before exit");
+    }
 }
 
 /// Whether mpv can use this proxy itself (it only speaks HTTP proxies).
@@ -699,7 +763,7 @@ pub fn kv_get(key: &str) -> Option<String> {
 }
 
 pub fn kv_set(key: &str, v: &str) {
-    let _ = save_setting_json(key, &v);
+    crate::crash::check(&format!("saving '{key}'"), save_setting_json(key, &v));
 }
 
 #[cfg(windows)]
@@ -820,21 +884,45 @@ pub fn subscriptions() -> Vec<Subscription> {
     rows.filter_map(Result::ok).collect()
 }
 
+/// The subscribed channel ids, kept in memory: views ask while they draw, and a
+/// database query there would wait for whichever background write holds the lock.
+fn subscribed_ids() -> &'static RwLock<Option<std::collections::HashSet<String>>> {
+    static IDS: RwLock<Option<std::collections::HashSet<String>>> = RwLock::new(None);
+    &IDS
+}
+
 pub fn is_subscribed(channel_id: &str) -> bool {
-    db().lock()
-        .query_row("SELECT 1 FROM subscriptions WHERE channel_id=?1", [channel_id], |_| Ok(()))
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
+    if let Some(ids) = subscribed_ids().read().as_ref() {
+        return ids.contains(channel_id);
+    }
+    let loaded: std::collections::HashSet<String> = {
+        let conn = db().lock();
+        let ids = conn.prepare("SELECT channel_id FROM subscriptions").and_then(|mut st| {
+            st.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect())
+        });
+        match ids {
+            Ok(ids) => ids,
+            Err(e) => {
+                crate::crash::log(format!("reading subscriptions: {e}"));
+                return false;
+            }
+        }
+    };
+    let subscribed = loaded.contains(channel_id);
+    subscribed_ids().write().get_or_insert(loaded);
+    subscribed
 }
 
 pub fn subscribe(channel_id: &str, name: &str, avatar: Option<&str>) {
-    let _ = db().lock().execute(
+    let written = db().lock().execute(
         "INSERT INTO subscriptions(channel_id, name, avatar, added_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(channel_id) DO UPDATE SET name=excluded.name, avatar=COALESCE(excluded.avatar, avatar)",
         params![channel_id, name, avatar, crate::api::json::now()],
     );
+    if crate::crash::check("saving a subscription", written).is_some()
+        && let Some(ids) = subscribed_ids().write().as_mut() {
+            ids.insert(channel_id.to_string());
+        }
     bump_generation();
 }
 
@@ -853,7 +941,10 @@ pub fn update_subscription_meta(channel_id: &str, name: &str, avatar: Option<&st
 
 pub fn unsubscribe(channel_id: &str) {
     let conn = db().lock();
-    let _ = conn.execute("DELETE FROM subscriptions WHERE channel_id=?1", [channel_id]);
+    if crate::crash::check("removing a subscription", conn.execute("DELETE FROM subscriptions WHERE channel_id=?1", [channel_id])).is_some()
+        && let Some(ids) = subscribed_ids().write().as_mut() {
+            ids.remove(channel_id);
+        }
     let _ = conn.execute("DELETE FROM profile_channels WHERE channel_id=?1", [channel_id]);
     let _ = conn.execute("DELETE FROM feed_cache WHERE channel_id=?1", [channel_id]);
     bump_generation();
@@ -877,11 +968,10 @@ pub fn profiles() -> Vec<Profile> {
     };
     let mut ps: Vec<Profile> = rows.filter_map(Result::ok).collect();
     for p in ps.iter_mut() {
-        if let Ok(mut st) = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1") {
-            if let Ok(ch) = st.query_map([p.id], |r| r.get(0)) {
+        if let Ok(mut st) = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1")
+            && let Ok(ch) = st.query_map([p.id], |r| r.get(0)) {
                 p.channels = ch.filter_map(Result::ok).collect();
             }
-        }
     }
     ps
 }
@@ -1030,11 +1120,10 @@ pub fn flush_history_progress() {
 pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     let Ok(conn) = read_connection() else { return Vec::new() };
     let q = query.to_lowercase();
-    if q.chars().count() >= 3 && !q.contains('\0') {
-        if let Some(entries) = indexed_history(&conn, &q, limit) {
+    if q.chars().count() >= 3 && !q.contains('\0')
+        && let Some(entries) = indexed_history(&conn, &q, limit) {
             return entries;
         }
-    }
     let Ok(mut st) = conn.prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC") else {
         return Vec::new();
     };
@@ -1114,11 +1203,10 @@ fn indexed_history(source: &Connection, query: &str, limit: usize) -> Option<Vec
         let row = read.query_row([id], |row| {
             Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         }).optional().ok()?;
-        if let Some((json, watched_at, progress, duration)) = row {
-            if let Ok(video) = serde_json::from_str(&json) {
+        if let Some((json, watched_at, progress, duration)) = row
+            && let Ok(video) = serde_json::from_str(&json) {
                 entries.push(HistoryEntry { video, watched_at, progress, duration });
             }
-        }
     }
     Some(entries)
 }
@@ -1636,11 +1724,10 @@ pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
     if s.hidden_videos.iter().any(|(id, _)| id == &v.id) {
         return true;
     }
-    if let Some(cid) = &v.channel_id {
-        if s.blocked_channels.iter().any(|(id, _)| id == cid) {
+    if let Some(cid) = &v.channel_id
+        && s.blocked_channels.iter().any(|(id, _)| id == cid) {
             return true;
         }
-    }
     if !s.blocked_keywords.is_empty() {
         let t = v.title.to_lowercase();
         if s.blocked_keywords.iter().any(|k| !k.trim().is_empty() && t.contains(&k.trim().to_lowercase())) {
@@ -1651,12 +1738,47 @@ pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
 }
 
 /// Local like state of a video: 1 liked, -1 disliked, 0 none.
+/// Every stored rating, read once: the watch page asks while it draws.
+fn ratings() -> &'static Mutex<Option<HashMap<String, i8>>> {
+    static RATINGS: Mutex<Option<HashMap<String, i8>>> = Mutex::new(None);
+    &RATINGS
+}
+
 pub fn rating(video_id: &str) -> i8 {
-    kv_get(&format!("rating:{video_id}")).and_then(|s| s.parse().ok()).unwrap_or(0)
+    if let Some(map) = ratings().lock().as_ref() {
+        return map.get(video_id).copied().unwrap_or(0);
+    }
+    let loaded: HashMap<String, i8> = {
+        let conn = db().lock();
+        let rows = conn.prepare("SELECT key, value FROM kv WHERE key LIKE 'rating:%'").and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|rows| {
+                rows.filter_map(Result::ok)
+                    .filter_map(|(key, value)| {
+                        let id = key.strip_prefix("rating:")?.to_string();
+                        let text: String = serde_json::from_str(&value).ok()?;
+                        Some((id, text.parse().ok()?))
+                    })
+                    .collect()
+            })
+        });
+        match rows {
+            Ok(map) => map,
+            Err(e) => {
+                crate::crash::log(format!("reading ratings: {e}"));
+                return 0;
+            }
+        }
+    };
+    let value = loaded.get(video_id).copied().unwrap_or(0);
+    ratings().lock().get_or_insert(loaded);
+    value
 }
 
 pub fn set_rating(video_id: &str, r: i8) {
     kv_set(&format!("rating:{video_id}"), &r.to_string());
+    if let Some(map) = ratings().lock().as_mut() {
+        map.insert(video_id.to_string(), r);
+    }
 }
 
 #[cfg(test)]
@@ -1833,5 +1955,41 @@ mod progress_queue_tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(read(), Some(77.0));
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn settings_reach_the_file_after_a_flush() {
+        update_settings(|s| s.ui_scale = 1.25);
+        // other tests change settings at the same time, so compare the file with the
+        // copy in memory instead of the value set here (and allow a racing write)
+        let on_disk = || {
+            let before = settings_snapshot().ui_scale as f64;
+            assert!(settings_writer().flush(std::time::Duration::from_secs(5)));
+            let text = std::fs::read_to_string(settings_file()).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            v["ui_scale"].as_f64() == Some(before) && settings_snapshot().ui_scale as f64 == before
+        };
+        assert!((0..5).any(|_| on_disk()), "settings.json does not match the settings in memory");
+    }
+
+    #[test]
+    fn subscription_and_rating_caches_follow_writes() {
+        let channel = "UC-cache-test";
+        assert!(!is_subscribed(channel));
+        subscribe(channel, "Cache test", None);
+        assert!(is_subscribed(channel));
+        unsubscribe(channel);
+        assert!(!is_subscribed(channel));
+
+        assert_eq!(rating("cache-test-video"), 0);
+        set_rating("cache-test-video", -1);
+        assert_eq!(rating("cache-test-video"), -1);
+        *ratings().lock() = None;
+        assert_eq!(rating("cache-test-video"), -1, "a reload reads the stored value back");
     }
 }

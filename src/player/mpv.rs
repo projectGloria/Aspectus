@@ -96,7 +96,7 @@ impl Node {
     }
 
     fn number(&self) -> Option<f64> {
-        (self.format == MPV_FORMAT_DOUBLE).then(|| unsafe { self.value.number })
+        (self.format == MPV_FORMAT_DOUBLE).then_some(unsafe { self.value.number })
     }
 
     unsafe fn cache_state(&self) -> Option<PropValue> {
@@ -233,6 +233,10 @@ fn lib() -> Result<&'static (Library, Fns)> {
         }
         #[cfg(all(windows, debug_assertions))]
         candidates.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/mpv/libmpv-2.dll")));
+        // Only folders that belong to this user or to administrators. A folder any user
+        // can create (such as C:\mpv) or a bare name resolved through the DLL search order
+        // (which includes the current folder) would let another account on the PC plant
+        // a libmpv that then runs inside this app.
         #[cfg(windows)]
         {
             let mut dirs_to_check: Vec<PathBuf> = Vec::new();
@@ -242,20 +246,41 @@ fn lib() -> Result<&'static (Library, Fns)> {
             if let Some(profile) = std::env::var_os("USERPROFILE") {
                 dirs_to_check.push(PathBuf::from(profile).join("scoop").join("apps").join("mpv").join("current"));
             }
-            dirs_to_check.push(PathBuf::from(r"C:\Program Files\mpv"));
-            dirs_to_check.push(PathBuf::from(r"C:\mpv"));
+            if let Some(program_files) = std::env::var_os("ProgramFiles") {
+                dirs_to_check.push(PathBuf::from(program_files).join("mpv"));
+            }
             for dir in dirs_to_check {
                 for name in LIBRARY_NAMES {
                     candidates.push(dir.join(name));
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         candidates.extend(LIBRARY_NAMES.iter().map(PathBuf::from));
         open_library(candidates)
     })
     .as_ref()
     .map_err(|e| anyhow!("{e}"))
+}
+
+/// Loads one candidate. On Windows only a full path is accepted, and libmpv's own
+/// imports are looked up in its folder, the app's folder and System32 — never in the
+/// current folder or on PATH.
+unsafe fn load_library(path: &std::path::Path) -> Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR};
+        if !path.is_absolute() {
+            return Err(libloading::Error::LoadLibraryExWUnknown);
+        }
+        // SAFETY: the caller accepts running the library's initializers, as with Library::new
+        unsafe { libloading::os::windows::Library::load_with_flags(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.map(Library::from)
+    }
+    #[cfg(not(windows))]
+    // SAFETY: as above
+    unsafe {
+        Library::new(path)
+    }
 }
 
 fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Library, Fns), String> {
@@ -265,7 +290,7 @@ fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Librar
         // "not found" from the names tried after it
         let mut first_real_err: Option<String> = None;
         for c in candidates {
-            match Library::new(&c) {
+            match load_library(&c) {
                 Ok(l) => {
                     macro_rules! sym {
                         ($n:literal) => {
@@ -426,13 +451,12 @@ unsafe fn preload_vulkan_loader() {
     #[cfg(not(debug_assertions))]
     let candidates = [dir.join("vulkan").join("vulkan-1.dll")];
     for p in candidates {
-        if p.is_file() {
-            if let Ok(l) = unsafe { Library::new(&p) } {
+        if p.is_file()
+            && let Ok(l) = unsafe { load_library(&p) } {
                 // stays loaded for the life of the process
                 std::mem::forget(l);
                 return;
             }
-        }
     }
 }
 
@@ -533,11 +557,10 @@ pub struct Mpv {
 struct HandleGuard(*mut mpv_handle);
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            if let Ok((_, f)) = lib() {
+        if !self.0.is_null()
+            && let Ok((_, f)) = lib() {
                 unsafe { (f.terminate_destroy)(self.0) };
             }
-        }
     }
 }
 
@@ -545,14 +568,13 @@ impl Drop for HandleGuard {
 struct RenderCtxGuard(*mut mpv_render_context);
 impl Drop for RenderCtxGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            if let Ok((_, f)) = lib() {
+        if !self.0.is_null()
+            && let Ok((_, f)) = lib() {
                 unsafe {
                     (f.rc_set_update_callback)(self.0, None, std::ptr::null_mut());
                     (f.rc_free)(self.0);
                 }
             }
-        }
     }
 }
 
@@ -566,15 +588,14 @@ impl Drop for EventThreadGuard {
     fn drop(&mut self) {
         if let Some(t) = self.thread.take() {
             self.stop.stop.store(true, Ordering::Relaxed);
-            if let Ok((_, f)) = lib() {
-                if let Ok(q) = CString::new("quit") {
+            if let Ok((_, f)) = lib()
+                && let Ok(q) = CString::new("quit") {
                     let mut ptrs = [q.as_ptr(), std::ptr::null()];
                     unsafe {
                         let _ = (f.command)(self.h, ptrs.as_mut_ptr());
                         (f.wakeup)(self.h);
                     }
                 }
-            }
             let _ = t.join();
         }
     }
@@ -747,7 +768,7 @@ impl Mpv {
                         continue;
                     }
                     let (tw, th) = *r.target.lock();
-                    let w = ((tw.max(16) + 15) / 16) * 16;
+                    let w = tw.max(16).div_ceil(16) * 16;
                     let h = th.max(16);
                     let stride = w as usize * 4;
                     let bytes = stride * h as usize;

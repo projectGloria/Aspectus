@@ -14,11 +14,10 @@ pub fn cached_feed(channel_filter: Option<&[String]>) -> (Vec<VideoItem>, Option
     let mut all = Vec::new();
     let mut oldest: Option<i64> = None;
     for s in subs {
-        if let Some(f) = channel_filter {
-            if !f.contains(&s.channel_id) {
+        if let Some(f) = channel_filter
+            && !f.contains(&s.channel_id) {
                 continue;
             }
-        }
         if let Some((vids, at)) = store::feed_cache_get(&s.channel_id) {
             oldest = Some(oldest.map_or(at, |o: i64| o.min(at)));
             all.extend(vids);
@@ -29,7 +28,7 @@ pub fn cached_feed(channel_filter: Option<&[String]>) -> (Vec<VideoItem>, Option
 }
 
 pub fn sort_feed(v: &mut Vec<VideoItem>) {
-    v.sort_by(|a, b| b.published_ts.unwrap_or(0).cmp(&a.published_ts.unwrap_or(0)));
+    v.sort_by_key(|x| std::cmp::Reverse(x.published_ts.unwrap_or(0)));
     let mut seen = std::collections::HashSet::new();
     v.retain(|x| seen.insert(x.id.clone()));
 }
@@ -37,8 +36,8 @@ pub fn sort_feed(v: &mut Vec<VideoItem>) {
 fn fetch_channel(sub: &Subscription, full: bool, shorts: bool, live: bool) -> Option<Vec<VideoItem>> {
     let mut out: Vec<VideoItem> = Vec::new();
     let mut ok = false;
-    if full {
-        if let Ok(p) = innertube::channel(&sub.channel_id, Some(VIDEOS_TAB)) {
+    if full
+        && let Ok(p) = innertube::channel(&sub.channel_id, Some(VIDEOS_TAB)) {
             ok = true;
             // refresh name/avatar in subscription list (only if still subscribed)
             if !p.info.name.is_empty() {
@@ -51,8 +50,8 @@ fn fetch_channel(sub: &Subscription, full: bool, shorts: bool, live: bool) -> Op
                 _ => None,
             }));
             for (tab, flag) in [(SHORTS_TAB, shorts), (LIVE_TAB, live)] {
-                if flag {
-                    if let Ok(t) = innertube::channel(&sub.channel_id, Some(tab)) {
+                if flag
+                    && let Ok(t) = innertube::channel(&sub.channel_id, Some(tab)) {
                         out.extend(t.page.items.into_iter().filter_map(|i| match i {
                             Item::Video(mut v) => {
                                 if v.channel_name.is_empty() {
@@ -68,19 +67,16 @@ fn fetch_channel(sub: &Subscription, full: bool, shorts: bool, live: bool) -> Op
                             _ => None,
                         }));
                     }
-                }
             }
         }
-    }
-    if !ok {
-        if let Ok((_, vids)) = services::channel_rss(&sub.channel_id) {
+    if !ok
+        && let Ok((_, vids)) = services::channel_rss(&sub.channel_id) {
             ok = true;
             out = vids;
             if !shorts {
                 out.retain(|v| !v.is_short);
             }
         }
-    }
     if !ok {
         return None;
     }

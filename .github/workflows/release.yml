@@ -10,9 +10,11 @@
 #                     (or, without gloria.toml, publishes the files as-is),
 #                     then publishes GitHub Release v<version> with SHA256SUMS.txt
 #
-# The shared jobs live in projectGloria/GloriaSetup and are used from @v0, a tag GloriaSetup's release moves
-# only after its own CI passed, so every release picks up the newest released checks and gloria-setup without
-# editing this file, and an unreleased change on GloriaSetup's main never breaks an app.
+# The shared jobs live in projectGloria/GloriaSetup. They are pinned to the commit the v0 tag pointed to when
+# this file was last updated, not to the tag itself: the release job gets `contents: write`, so a moved tag
+# must not be able to change what runs with it. To take a newer GloriaSetup release, look up the tag's commit
+#   git ls-remote https://github.com/projectGloria/GloriaSetup refs/tags/v0
+# and put it in both `uses:` lines below.
 name: Release
 
 on:
@@ -32,7 +34,7 @@ concurrency:
 
 jobs:
   check:
-    uses: projectGloria/GloriaSetup/.github/workflows/app-check.yml@v0
+    uses: projectGloria/GloriaSetup/.github/workflows/app-check.yml@0937cdbc8994e1d13390875c188c57ef9dc3ccc8 # v0
     # Extra files that carry the version (nested crates, .csproj), one per line:
     # with:
     #   version_files: |
@@ -126,7 +128,7 @@ jobs:
 
   release:
     needs: [check, build]
-    uses: projectGloria/GloriaSetup/.github/workflows/app-release.yml@v0
+    uses: projectGloria/GloriaSetup/.github/workflows/app-release.yml@0937cdbc8994e1d13390875c188c57ef9dc3ccc8 # v0
     permissions:
       contents: write
     with:

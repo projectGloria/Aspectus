@@ -3,15 +3,15 @@ name: Windows build
 on:
   push:
     branches: [main]
-    paths: ["src/**", "Cargo.toml", "Cargo.lock", "build.rs", "assets/**", "installer/**", ".github/workflows/windows.yml"]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", "build.rs", "assets/**", ".github/workflows/windows.yml"]
   pull_request:
   workflow_dispatch:
     inputs:
       package:
-        description: "Also build the installer and the zip"
+        description: "Also build the portable zip (releases are packed by release.yml)"
         type: boolean
         default: false
-  # release.yml builds the release packages with this
+  # reusable from other workflows
   workflow_call:
     inputs:
       package:
@@ -35,11 +35,13 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # libmpv is loaded at runtime, so building and testing don't need it
       - name: Build
@@ -47,6 +49,9 @@ jobs:
 
       - name: Test
         run: cargo test --release --locked
+
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Get libmpv
         if: inputs.package
@@ -93,14 +98,6 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
           New-Item -ItemType Directory -Force dist | Out-Null
 
-          # installer
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress | Out-Null
-          }
-          & $iscc /Q "/DAppVersion=$version" installer\aspectus.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
-
           # zip: the app and libmpv, to run without installing
           $name = "Aspectus-$version-windows-x64"
           New-Item -ItemType Directory -Force "dist/$name" | Out-Null
@@ -113,11 +110,10 @@ jobs:
           Remove-Item -Recurse "dist/$name"
           Get-ChildItem dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: inputs.package
         with:
           name: windows-x64
           path: |
-            dist/*-setup.exe
             dist/*.zip
           if-no-files-found: error

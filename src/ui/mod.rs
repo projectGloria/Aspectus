@@ -138,6 +138,7 @@ impl BlockingPool {
                         futures::executor::block_on(receiver.next())
                     };
                     let Some(job) = job else { break };
+                    // the panic hook has logged it; the worker carries on with the next job
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 })
                 .expect("start blocking worker");
@@ -156,7 +157,13 @@ impl BlockingPool {
                 }
             })).await.expect("blocking workers closed");
         }
-        receive.await.expect("blocking worker panicked")
+        match receive.await {
+            Ok(value) => value,
+            // The job panicked (logged by the panic hook). Panicking here as well would take
+            // the UI thread and the whole app down with it, so the waiting task is left
+            // pending instead: it is dropped with the view that started it.
+            Err(_) => std::future::pending().await,
+        }
     }
 }
 
@@ -263,7 +270,7 @@ pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, mut actio
     cx.refresh_windows();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             cx.default_global::<Toasts>().items.retain(|x| x.id != id);
             cx.refresh_windows();
         });
@@ -492,5 +499,14 @@ mod tests {
     fn blocking_pool_runs_jobs() {
         let out = futures::executor::block_on(super::blocking(|| 42));
         assert_eq!(out, 42);
+    }
+
+    #[test]
+    fn a_panicking_job_leaves_the_caller_waiting_and_the_pool_working() {
+        use futures::FutureExt;
+        let mut waiting = Box::pin(super::blocking_speculative(|| -> u32 { panic!("synthetic job panic") }));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!((&mut waiting).now_or_never().is_none());
+        assert_eq!(futures::executor::block_on(super::blocking_speculative(|| 7)), 7);
     }
 }

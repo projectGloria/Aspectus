@@ -60,7 +60,7 @@ pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
                     blocking(move || crate::api::services::dearrow_branding(&id2)).await;
                     // cached now; dropping the mark lets it be looked up again if the cache is trimmed
                     pending().lock().remove(&id);
-                    let _ = cx.update(|cx| cx.refresh_windows());
+                    cx.update(|cx| cx.refresh_windows());
                 })
                 .detach();
             }
@@ -74,11 +74,10 @@ pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
 pub fn meta_line(v: &VideoItem) -> String {
     let s = store::settings_snapshot();
     let mut parts = Vec::new();
-    if !s.hide_view_counts {
-        if let Some(vw) = &v.views_text {
+    if !s.hide_view_counts
+        && let Some(vw) = &v.views_text {
             parts.push(vw.clone());
         }
-    }
     if v.is_live {
         if parts.is_empty() {
             parts.push(t("LIVE").into());
@@ -223,7 +222,7 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
                 let saved_locally = local.is_some();
                 cx.spawn(async move |cx| {
                     let result = blocking(move || crate::api::auth::set_account_playlist_saved(&session, "WL", &id, true)).await;
-                    let _ = cx.update(|cx| match result {
+                    cx.update(|cx| match result {
                         Ok(()) => toast(cx, t("Saved to Watch later")),
                         Err(_) if saved_locally => toast(cx, t("Saved locally. Couldn't save to YouTube Watch later")),
                         Err(_) => toast(cx, t("Couldn't save to that YouTube playlist")),
@@ -412,12 +411,11 @@ fn video_title(id: impl Into<ElementId>, title: String) -> Stateful<Div> {
 
 fn middle_click_tab(route: Route) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     move |event, window, cx| {
-        if let ClickEvent::Mouse(click) = event {
-            if click.down.button == MouseButton::Middle && click.up.button == MouseButton::Middle {
+        if let ClickEvent::Mouse(click) = event
+            && click.down.button == MouseButton::Middle && click.up.button == MouseButton::Middle {
                 cx.stop_propagation();
                 open_in_new_tab(route.clone(), false, window, cx);
             }
-        }
     }
 }
 
@@ -781,7 +779,7 @@ pub fn sync_subscription(channel_id: String, on: bool, cx: &mut App) {
     cx.spawn(async move |cx| {
         let res = blocking(move || crate::api::auth::subscribe(&channel_id, on)).await;
         if res.is_err() {
-            let _ = cx.update(|cx| toast(cx, t("Couldn't update the subscription on your YouTube account")));
+            cx.update(|cx| toast(cx, t("Couldn't update the subscription on your YouTube account")));
         }
     })
     .detach();

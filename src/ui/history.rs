@@ -82,7 +82,7 @@ fn refresh(cx: &mut App, protected_video: Option<String>, browsing: bool) -> Opt
     let pending = refresh.clone();
     cx.spawn(async move |cx| {
         let snapshot = pending.await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             let active_key = Account::current().as_ref().map(Account::key);
             let state = cx.global_mut::<AccountHistory>();
             if state.account_key != key || state.requested_at != Some(requested_at) {
@@ -108,11 +108,10 @@ fn refresh(cx: &mut App, protected_video: Option<String>, browsing: bool) -> Opt
             if merged {
                 let mut progress = loaded_progress.unwrap_or_default();
                 let p = player(cx).read(cx);
-                if !p.paused && !p.loading && p.time > 0.0 {
-                    if let Some(video) = &p.video {
+                if !p.paused && !p.loading && p.time > 0.0
+                    && let Some(video) = &p.video {
                         progress.insert(video.id.clone(), (p.time, p.duration));
                     }
-                }
                 if cx
                     .try_global::<super::cards::Watched>()
                     .is_none_or(|watched| watched.0 != progress)

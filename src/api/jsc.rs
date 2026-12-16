@@ -34,17 +34,15 @@ static PLAYER_FETCH: Mutex<()> = Mutex::new(());
 
 /// The current player script, cached for an hour.
 pub fn player() -> Result<Arc<Player>> {
-    if let Some((p, t)) = PLAYER.lock().clone() {
-        if t.elapsed() < Duration::from_secs(3600) {
+    if let Some((p, t)) = PLAYER.lock().clone()
+        && t.elapsed() < Duration::from_secs(3600) {
             return Ok(p);
         }
-    }
     let _fetch_guard = PLAYER_FETCH.lock();
-    if let Some((p, t)) = PLAYER.lock().clone() {
-        if t.elapsed() < Duration::from_secs(3600) {
+    if let Some((p, t)) = PLAYER.lock().clone()
+        && t.elapsed() < Duration::from_secs(3600) {
             return Ok(p);
         }
-    }
     let api = http::get_text("https://www.youtube.com/iframe_api")?;
     let id = player_id(&api).ok_or_else(|| anyhow!("no player id in iframe_api"))?;
     let known = PLAYER.lock().clone().map(|(p, _)| p).filter(|p| p.id == id);
@@ -124,11 +122,10 @@ static RUNTIME: Mutex<Option<(Option<Runtime>, Instant)>> = Mutex::new(None);
 /// one is found, else the built-in engine. A miss is rechecked after a minute
 /// so installing one takes effect without a restart.
 pub fn runtime() -> Runtime {
-    if let Some((r, t)) = RUNTIME.lock().clone() {
-        if r.is_some() || t.elapsed() < Duration::from_secs(60) {
+    if let Some((r, t)) = RUNTIME.lock().clone()
+        && (r.is_some() || t.elapsed() < Duration::from_secs(60)) {
             return r.unwrap_or_else(Runtime::embedded);
         }
-    }
     let found = find_runtime();
     *RUNTIME.lock() = Some((found.clone(), Instant::now()));
     found.unwrap_or_else(Runtime::embedded)

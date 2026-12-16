@@ -74,12 +74,11 @@ impl FeedPage {
     }
 
     fn load_cached(&mut self) {
-        if self.profile.is_none() {
-            if let Some(account_feed) = &self.account_feed {
+        if self.profile.is_none()
+            && let Some(account_feed) = &self.account_feed {
                 self.feed = account_feed.snapshot.clone();
                 return;
             }
-        }
         let f = self.filter();
         let (videos, updated_at) = crate::feed::cached_feed(f.as_deref());
         self.feed = FeedSnapshot { videos: videos.into(), updated_at };
@@ -153,16 +152,14 @@ impl FeedPage {
         cx.spawn(async move |this, cx| {
             let (videos, failed, from_account, continuation) = blocking(move || {
                 // signed in: the account's own subscriptions feed, one request instead of one per channel
-                if account {
-                    if let Ok((mut v, continuation)) = crate::api::auth::subscriptions_videos(4) {
-                        if !v.is_empty() || continuation.is_some() {
+                if account
+                    && let Ok((mut v, continuation)) = crate::api::auth::subscriptions_videos(4)
+                        && (!v.is_empty() || continuation.is_some()) {
                             // it isn't in date order, and the day headings repeat
                             // ("Yesterday", "This week", "Yesterday") unless it is
                             crate::feed::sort_feed(&mut v);
                             return (v, 0, true, continuation);
                         }
-                    }
-                }
                 let (videos, failed) = crate::feed::refresh(filter, move |d, t| {
                     prog.0.store(d, Ordering::SeqCst);
                     prog.1.store(t, Ordering::SeqCst);
@@ -413,63 +410,6 @@ fn subscription_rows<'a>(
     rows
 }
 
-#[cfg(test)]
-mod feed_selection_tests {
-    use super::*;
-
-    fn feed(id: &str) -> FeedSnapshot {
-        FeedSnapshot {
-            videos: vec![VideoItem { id: id.to_string(), ..Default::default() }].into(),
-            updated_at: Some(1),
-        }
-    }
-
-    #[::core::prelude::v1::test]
-    fn account_feed_survives_profile_switches_and_local_fallback() {
-        let mut page = FeedPage {
-            feed: feed("filtered"),
-            account_feed: None,
-            profile: Some(1),
-            kind: Kind::All,
-            refreshing: false,
-            progress: Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))),
-            scroll: ListState::new(0, ListAlignment::Top, px(200.)),
-            rows: Arc::new(Vec::new()),
-            row_width: px(0.),
-            loading_older: false,
-        };
-
-        page.receive_feed(None, feed("account"), Some(Arc::new(())), Some("cursor".into()));
-        assert_eq!(page.feed.videos[0].id, "filtered");
-
-        page.profile = None;
-        page.load_cached();
-        assert_eq!(page.feed.videos[0].id, "account");
-
-        page.receive_feed(Some(1), feed("late-filtered"), None, None);
-        page.receive_feed(None, FeedSnapshot::default(), None, None);
-        assert_eq!(page.feed.videos[0].id, "account");
-        assert_eq!(page.account_feed.as_ref().unwrap().continuation.as_deref(), Some("cursor"));
-    }
-
-    #[::core::prelude::v1::test]
-    fn older_feed_stays_virtualized_by_rows_in_both_layouts() {
-        let videos: Vec<_> = (0..400).map(|i| VideoItem {
-            id: format!("video-{i}"),
-            published_ts: Some(-(i as i64) * 3600),
-            ..Default::default()
-        }).collect();
-        let flat = subscription_rows(videos.iter().enumerate(), 5, false, 0);
-        assert_eq!(flat.len(), 80);
-        let grouped = subscription_rows(videos.iter().enumerate(), 5, true, 0);
-        assert!(matches!(grouped.first(), Some(SubscriptionRow::Heading("Today"))));
-        assert_eq!(grouped.iter().filter_map(|row| match row {
-            SubscriptionRow::Videos(indices) => Some(indices.len()),
-            SubscriptionRow::Heading(_) => None,
-        }).sum::<usize>(), 400);
-    }
-}
-
 // ───────────────────────── manage channels & profiles ─────────────────────────
 
 pub struct ChannelsPage {
@@ -612,5 +552,62 @@ impl Render for ChannelsPage {
                     .child(list),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod feed_selection_tests {
+    use super::*;
+
+    fn feed(id: &str) -> FeedSnapshot {
+        FeedSnapshot {
+            videos: vec![VideoItem { id: id.to_string(), ..Default::default() }].into(),
+            updated_at: Some(1),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn account_feed_survives_profile_switches_and_local_fallback() {
+        let mut page = FeedPage {
+            feed: feed("filtered"),
+            account_feed: None,
+            profile: Some(1),
+            kind: Kind::All,
+            refreshing: false,
+            progress: Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))),
+            scroll: ListState::new(0, ListAlignment::Top, px(200.)),
+            rows: Arc::new(Vec::new()),
+            row_width: px(0.),
+            loading_older: false,
+        };
+
+        page.receive_feed(None, feed("account"), Some(Arc::new(())), Some("cursor".into()));
+        assert_eq!(page.feed.videos[0].id, "filtered");
+
+        page.profile = None;
+        page.load_cached();
+        assert_eq!(page.feed.videos[0].id, "account");
+
+        page.receive_feed(Some(1), feed("late-filtered"), None, None);
+        page.receive_feed(None, FeedSnapshot::default(), None, None);
+        assert_eq!(page.feed.videos[0].id, "account");
+        assert_eq!(page.account_feed.as_ref().unwrap().continuation.as_deref(), Some("cursor"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn older_feed_stays_virtualized_by_rows_in_both_layouts() {
+        let videos: Vec<_> = (0..400).map(|i| VideoItem {
+            id: format!("video-{i}"),
+            published_ts: Some(-(i as i64) * 3600),
+            ..Default::default()
+        }).collect();
+        let flat = subscription_rows(videos.iter().enumerate(), 5, false, 0);
+        assert_eq!(flat.len(), 80);
+        let grouped = subscription_rows(videos.iter().enumerate(), 5, true, 0);
+        assert!(matches!(grouped.first(), Some(SubscriptionRow::Heading("Today"))));
+        assert_eq!(grouped.iter().filter_map(|row| match row {
+            SubscriptionRow::Videos(indices) => Some(indices.len()),
+            SubscriptionRow::Heading(_) => None,
+        }).sum::<usize>(), 400);
     }
 }

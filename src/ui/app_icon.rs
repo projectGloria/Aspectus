@@ -104,7 +104,7 @@ pub fn set_window_icon(window: &Window) {
     const SM_CXSMICON: i32 = 49;
     let Ok(h) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::Win32(w) = h.as_raw() else { return };
-    let id = 1usize as *const u16; // MAKEINTRESOURCE(1) -> assets/aspectus.ico
+    let id = std::ptr::dangling::<u16>(); // MAKEINTRESOURCE(1) -> assets/aspectus.ico
     unsafe {
         let inst = GetModuleHandleW(std::ptr::null());
         let big_size = GetSystemMetrics(SM_CXICON).max(32);

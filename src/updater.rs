@@ -1,4 +1,5 @@
-//! In-app updates from the project's GitHub releases (pre-releases included).
+//! In-app updates from the project's GitHub releases. A pre-release build is also
+//! offered newer pre-releases; a stable build only stable releases.
 use crate::api::http;
 use crate::i18n::tf;
 use crate::store;
@@ -78,6 +79,12 @@ fn parse_version(v: &str) -> (u64, u64, u64, u32, u64) {
     (a, b, c, stage, num)
 }
 
+/// A stable build is offered stable releases only; a pre-release build (alpha, beta,
+/// rc) is also offered newer pre-releases.
+fn offers_prerelease(current: &str) -> bool {
+    parse_version(current).3 != 9
+}
+
 pub fn is_newer(tag: &str, current: &str) -> bool {
     parse_version(tag) > parse_version(current)
 }
@@ -143,6 +150,7 @@ pub fn check() -> Result<Option<Release>> {
     let newest = list
         .iter()
         .filter(|r| !r.get("draft").and_then(Value::as_bool).unwrap_or(false))
+        .filter(|r| offers_prerelease(current_version()) || !r.get("prerelease").and_then(Value::as_bool).unwrap_or(false))
         .filter_map(|r| Some((r.get("tag_name")?.as_str()?.to_string(), r)))
         .max_by(|a, b| parse_version(&a.0).cmp(&parse_version(&b.0)));
     let Some((tag, r)) = newest else { return Ok(None) };
@@ -175,7 +183,7 @@ pub fn check_now(manual: bool, cx: &mut App) {
     cx.spawn(async move |cx| {
         let res = blocking(check).await;
         BUSY.store(false, Ordering::SeqCst);
-        let _ = cx.update(|cx| match res {
+        cx.update(|cx| match res {
             Ok(Some(rel)) => {
                 let skipped = store::kv_get("update_skip").as_deref() == Some(rel.tag.as_str());
                 set_status(Status::Available(rel.clone()), cx);
@@ -207,7 +215,7 @@ pub fn check_on_startup(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
-        let _ = cx.update(|cx| check_now(false, cx));
+        cx.update(|cx| check_now(false, cx));
     })
     .detach();
 }
@@ -224,6 +232,12 @@ pub fn skip(cx: &mut App) {
     }
 }
 
+/// Whether this release can be installed from inside the app: Windows, an installer
+/// on the release, and an installed (not portable) copy running.
+pub fn can_install(rel: &Release) -> bool {
+    cfg!(windows) && rel.asset.is_some() && !std::env::current_exe().ok().is_some_and(|exe| is_portable(&exe))
+}
+
 /// Downloads the new version and starts installing it. On Windows the installer
 /// runs silently, replaces the app and opens it again.
 pub fn install(cx: &mut App) {
@@ -231,8 +245,9 @@ pub fn install(cx: &mut App) {
         Status::Available(r) => r.clone(),
         _ => return,
     };
-    let Some(Asset { name, url, size, sha256 }) = rel.asset.clone().filter(|_| cfg!(windows)) else {
-        // no installer for this platform: the release page has the downloads
+    let Some(Asset { name, url, size, sha256 }) = rel.asset.clone().filter(|_| can_install(&rel)) else {
+        // no installer for this platform, or a portable copy the installer would not
+        // replace: the release page has the downloads
         let is_ours = url::Url::parse(&rel.page).ok().is_some_and(|u| {
             u.scheme() == "https"
                 && u.host_str() == Some("github.com")
@@ -300,22 +315,25 @@ pub fn install(cx: &mut App) {
     .detach();
 }
 
-fn installer_command(path: &std::path::Path, executable: Option<&std::path::Path>) -> std::process::Command {
+/// Releases are packed with gloria-setup (projectGloria/GloriaSetup), which accepts
+/// only its own switches and exits with code 6 on anything else. `/S` installs silently
+/// over the existing installation (closing the app if it is still running) and
+/// `/RELAUNCH` starts it again afterwards.
+fn installer_command(path: &std::path::Path) -> std::process::Command {
     let mut command = std::process::Command::new(path);
-    command.args(["/SP-", "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]);
-    if let Some(dir) = executable.and_then(portable_dir) {
-        let mut destination = std::ffi::OsString::from("/DIR=");
-        destination.push(dir);
-        command.arg("/PORTABLEUPDATE=1").arg(destination);
-    }
+    command.args(["/S", "/RELAUNCH"]);
     command
 }
 
-fn portable_dir(executable: &std::path::Path) -> Option<&std::path::Path> {
-    let dir = executable.parent()?;
-    let name = executable.file_name()?.to_str()?;
-    let portable = dir.join("aspectus.portable").is_file() || dir.join("README.md").is_file();
-    (name.eq_ignore_ascii_case("aspectus.exe") && portable && dir.join("libmpv-2.dll").is_file()).then_some(dir)
+/// A copy run from an extracted ZIP rather than from an installation. gloria-setup
+/// installs into its own folder and would not replace such a copy, so it is sent to
+/// the release page instead. ZIPs released before the marker shipped carry the
+/// README; an installed copy has an install manifest or an uninstaller.
+fn is_portable(executable: &std::path::Path) -> bool {
+    let Some(dir) = executable.parent() else { return false };
+    let installed = ["install-manifest.json", "uninstall.exe", "unins000.exe"].iter().any(|f| dir.join(f).is_file());
+    let marked = dir.join("aspectus.portable").is_file() || dir.join("README.md").is_file();
+    !installed && marked && dir.join("libmpv-2.dll").is_file()
 }
 
 fn run_installer(path: &std::path::Path, expected_sha256: &str, rel: Release, cx: &mut App) {
@@ -325,8 +343,7 @@ fn run_installer(path: &std::path::Path, expected_sha256: &str, rel: Release, cx
         toast(cx, crate::i18n::t("Update verification failed"));
         return;
     }
-    let executable = std::env::current_exe().ok();
-    let mut command = installer_command(path, executable.as_deref());
+    let mut command = installer_command(path);
     match command.spawn() {
         Ok(_) => {
             store::kv_set("update_skip", "");
@@ -342,24 +359,28 @@ fn run_installer(path: &std::path::Path, expected_sha256: &str, rel: Release, cx
 
 #[cfg(test)]
 mod tests {
-    use super::{installer_command, is_newer, pick_asset};
+    use super::{installer_command, is_newer, is_portable, pick_asset};
 
     #[test]
-    fn portable_update_targets_the_running_copy() {
-        let dir = crate::store::data_dir().join("Папка Aspectus");
-        std::fs::create_dir_all(&dir).unwrap();
-        let executable = dir.join("aspectus.exe");
-        let setup = std::path::Path::new("update-setup.exe");
-        std::fs::write(dir.join("libmpv-2.dll"), []).unwrap();
-        assert!(!installer_command(setup, Some(&executable)).get_args().any(|arg| arg == "/PORTABLEUPDATE=1"));
+    fn installer_gets_only_gloria_setup_switches() {
+        let command = installer_command(std::path::Path::new("Aspectus_1.0.1_x64-setup.exe"));
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["/S", "/RELAUNCH"]);
+    }
 
+    #[test]
+    fn portable_copies_are_told_apart_from_installs() {
+        let dir = crate::store::data_dir().join("Папка Aspectus");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let executable = dir.join("Aspectus.exe");
+        std::fs::write(dir.join("libmpv-2.dll"), []).unwrap();
+        assert!(!is_portable(&executable));
         // ZIPs released before the marker shipped include the README.
         std::fs::write(dir.join("README.md"), []).unwrap();
-        let command = installer_command(setup, Some(&executable));
-        let mut destination = std::ffi::OsString::from("/DIR=");
-        destination.push(dir);
-        assert!(command.get_args().any(|arg| arg == "/PORTABLEUPDATE=1"));
-        assert!(command.get_args().any(|arg| arg == destination));
+        assert!(is_portable(&executable));
+        std::fs::write(dir.join("install-manifest.json"), []).unwrap();
+        assert!(!is_portable(&executable));
     }
     #[test]
     fn versions() {
@@ -369,6 +390,8 @@ mod tests {
         assert!(is_newer("v0.2.0-alpha", "0.1.0"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0-alpha"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0"));
+        assert!(!super::offers_prerelease("1.0.0"));
+        assert!(super::offers_prerelease("1.1.0-beta.2"));
     }
 
     #[test]

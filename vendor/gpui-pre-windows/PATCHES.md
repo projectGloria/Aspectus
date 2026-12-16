@@ -1,7 +1,7 @@
 # gpui-pre-windows 0.3.12, patched
 
 Copy of [gpui-pre-windows 0.3.12](https://crates.io/crates/gpui-pre-windows)
-(Zed's `gpui_windows` crate, Apache-2.0) with one fix in `src/direct_write.rs`:
+(Zed's `gpui_windows` crate, Apache-2.0) with these changes. Text layout, in `src/direct_write.rs`:
 right-to-left text (Arabic, Hebrew, ...) needs visual glyph ordering.
 
 - `DrawGlyphRun`: DirectWrite returns a right-to-left run (odd `bidiLevel`) in

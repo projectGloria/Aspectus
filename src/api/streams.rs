@@ -138,7 +138,7 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
             // for the first few seconds after handing them out, so it steps in
             // only when visionOS fails. The view reaches the account either way.
             // Anonymous, it is one more fallback further down.
-            let signed_in = crate::api::auth::signed_in();
+            let signed_in = crate::api::auth::tv_signed_in();
             let t = std::time::Instant::now();
             let vision = visionos(video_id);
             if crate::perf::on() {
@@ -226,11 +226,10 @@ fn cache_put(id: &str, info: &StreamInfo) {
     }
     let mut c = cache().lock();
     c.retain(|_, (_, t)| t.elapsed() < CACHE_TTL);
-    if c.len() >= CACHE_MAX {
-        if let Some(oldest_key) = c.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
+    if c.len() >= CACHE_MAX
+        && let Some(oldest_key) = c.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
             c.remove(&oldest_key);
         }
-    }
     c.insert(id.to_string(), (info.clone(), std::time::Instant::now()));
 }
 
@@ -259,11 +258,10 @@ fn inflight_lock(id: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
 pub fn visitor_data() -> Option<String> {
     use parking_lot::Mutex;
     static VD: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
-    if let Some((v, t)) = VD.lock().clone() {
-        if t.elapsed() < std::time::Duration::from_secs(6 * 3600) {
+    if let Some((v, t)) = VD.lock().clone()
+        && t.elapsed() < std::time::Duration::from_secs(6 * 3600) {
             return Some(v);
         }
-    }
     let body = json!({ "context": { "client": { "clientName": "WEB", "clientVersion": crate::api::innertube::WEB_VERSION, "hl": "en", "gl": "US" } } });
     let r = http::post_json("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", &body, &[]).ok()?;
     let v = r.pointer("/responseContext/visitorData")?.as_str()?.to_string();
@@ -389,11 +387,10 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
                 continue;
             };
             if has_hls(&r) {
-                if vd.is_empty() {
-                    if let Some(v) = r.pointer("/responseContext/visitorData").and_then(Value::as_str) {
+                if vd.is_empty()
+                    && let Some(v) = r.pointer("/responseContext/visitorData").and_then(Value::as_str) {
                         *IOS_VISITOR.lock() = v.to_string();
                     }
-                }
                 last = Some(r);
                 break;
             }
@@ -447,8 +444,8 @@ fn hls_variants(video_id: &str, master_url: &str, vod: bool) -> Result<(Vec<Stre
             if is_orig && !lang_code.is_empty() && hls_orig_lang.is_none() {
                 hls_orig_lang = Some(lang_code.clone());
             }
-            if let Some(name) = media_name {
-                if !audio.iter().any(|a| a.audio_language.as_deref() == Some(name.as_str())) {
+            if let Some(name) = media_name
+                && !audio.iter().any(|a| a.audio_language.as_deref() == Some(name.as_str())) {
                     audio.push(StreamFormat {
                         mime: "audio/hls".into(),
                         is_audio: true,
@@ -459,7 +456,6 @@ fn hls_variants(video_id: &str, master_url: &str, vod: bool) -> Result<(Vec<Stre
                         ..Default::default()
                     });
                 }
-            }
             continue;
         }
         if !l.starts_with("#EXT-X-STREAM-INF") {
@@ -891,8 +887,8 @@ fn extract_innertube_original_lang(r: &Value) -> Option<String> {
         }) {
             return Some(lang);
         }
-        if tracks.len() == 1 {
-            if let Some(lang) = tracks[0]
+        if tracks.len() == 1
+            && let Some(lang) = tracks[0]
                 .get("audioTrackId")
                 .and_then(Value::as_str)
                 .and_then(|id| id.split('.').next())
@@ -900,7 +896,6 @@ fn extract_innertube_original_lang(r: &Value) -> Option<String> {
             {
                 return Some(lang);
             }
-        }
     }
     None
 }
@@ -999,7 +994,7 @@ pub fn parse_storyboard(spec: &str) -> Option<Storyboard> {
     let base = parts.next()?;
     let levels: Vec<&str> = parts.collect();
     // pick the highest-resolution level (last)
-    let (li, lvl) = levels.iter().enumerate().last()?;
+    let (li, lvl) = levels.iter().enumerate().next_back()?;
     let f: Vec<&str> = lvl.split('#').collect();
     if f.len() < 8 {
         return None;
@@ -1020,8 +1015,8 @@ pub fn parse_storyboard(spec: &str) -> Option<Storyboard> {
 }
 
 fn sort_formats(info: &mut StreamInfo) {
-    info.video.sort_by(|a, b| (b.height, b.fps, b.bitrate).cmp(&(a.height, a.fps, a.bitrate)));
-    info.audio.sort_by(|a, b| b.bitrate.cmp(&a.bitrate));
+    info.video.sort_by_key(|f| std::cmp::Reverse((f.height, f.fps, f.bitrate)));
+    info.audio.sort_by_key(|f| std::cmp::Reverse(f.bitrate));
 }
 
 static YTDLP_CACHED: parking_lot::Mutex<Option<(String, Option<String>)>> = parking_lot::Mutex::new(None);
@@ -1034,11 +1029,10 @@ pub fn reset_ytdlp_cache() {
 pub fn ytdlp_path() -> Option<String> {
     static CACHED: &parking_lot::Mutex<Option<(String, Option<String>)>> = &YTDLP_CACHED;
     let custom = crate::store::settings_snapshot().ytdlp_path.clone();
-    if let Some((key, found)) = CACHED.lock().clone() {
-        if key == custom {
+    if let Some((key, found)) = CACHED.lock().clone()
+        && key == custom {
             return found;
         }
-    }
     let found = find_ytdlp(&custom);
     *CACHED.lock() = Some((custom, found.clone()));
     found
@@ -1116,8 +1110,8 @@ fn with_sign_in_fallback(video_id: &str, res: Result<StreamInfo>) -> Result<Stre
         Err(e) if needs_sign_in(&format!("{e:#}")) => match ytdlp_signed_in(video_id) {
             Some(Ok(info)) => Ok(info),
             Some(Err(e2)) => Err(anyhow!("{e}\nyt-dlp (signed in): {e2}")),
-            None if crate::api::auth::signed_in() => Err(anyhow!(
-                "{e}\nYouTube wants a signed-in viewer for this video, and playing it with your account failed. Connect a browser session under “YouTube watch history” in Settings and Aspectus will play it with your account through yt-dlp."
+            None if crate::api::auth::tv_signed_in() => Err(anyhow!(
+                "{e}\nYouTube wants a signed-in viewer for this video, and playing it with your account failed. Sign in through your browser under “Browser sign-in” in Settings and Aspectus will play it with your account through yt-dlp."
             )),
             None => Err(e),
         },
@@ -1151,11 +1145,10 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
         retry.args(cmd.get_args()).arg("--extractor-args").arg(crate::downloads::YTDLP_IOS);
         retry.env("PYTHONIOENCODING", "utf-8");
         hide_window(&mut retry);
-        if let Ok(o) = retry.output() {
-            if let Ok(info) = ytdlp_inventory(video_id, &o) {
+        if let Ok(o) = retry.output()
+            && let Ok(info) = ytdlp_inventory(video_id, &o) {
                 return Ok(info);
             }
-        }
     }
     result
 }

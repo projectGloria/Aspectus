@@ -32,7 +32,7 @@ fn playback_error_message(error: &str) -> String {
         let msg = if crate::api::web::connected() {
             "YouTube requested verification before providing a video stream."
         } else {
-            "YouTube blocked anonymous playback for this video. Connect “YouTube watch history” in Settings to play it with your account, or try another network."
+            "YouTube blocked anonymous playback for this video. Sign in to play it with your account, or try another network."
         };
         return crate::i18n::t(msg).into();
     }
@@ -433,21 +433,20 @@ impl Render for PlayerView {
                     this.pip_press = None;
                 }
                 // PiP: dragging the picture moves the window
-                if let Some(origin) = this.pip_press.filter(|_| this.drag_seek.is_none() && !this.drag_vol) {
-                    if (ev.position - origin).magnitude() >= 5. {
+                if let Some(origin) = this.pip_press.filter(|_| this.drag_seek.is_none() && !this.drag_vol)
+                    && (ev.position - origin).magnitude() >= 5. {
                         this.pip_press = None;
                         this.pip_moved = true;
                         this.pip_move_echo = true;
                         crate::ui::pip::begin_window_move(window);
                         return;
                     }
-                }
                 // a seek or volume drag whose release we missed (something under
                 // the pointer kept it) ends here, where the button was last held
                 if (this.drag_seek.is_some() || this.drag_vol) && ev.pressed_button != Some(MouseButton::Left) {
                     this.finish_drag(cx);
                 }
-                if let Some(_) = this.drag_seek {
+                if this.drag_seek.is_some() {
                     let f = Self::frac_in(this.seek_bounds.get(), ev.position.x);
                     this.drag_seek = Some(f);
                     this.hover_frac = Some(f);
@@ -570,11 +569,10 @@ impl Render for PlayerView {
                 })),
         );
 
-        if !mini && !audio_only {
-            if let Some(layer) = self.render_annotations(time, vsize, aspect, full_height, cx) {
+        if !mini && !audio_only
+            && let Some(layer) = self.render_annotations(time, vsize, aspect, full_height, cx) {
                 root = root.child(layer);
             }
-        }
 
         let player = self.player.read(cx);
         let feedback = match player.keyboard_feedback() {
@@ -772,8 +770,8 @@ impl Render for PlayerView {
             self.vol_hover = false;
         }
         if show {
-            if !self.mini && !self.pip && settings.show_player_title {
-                if let Some(v) = &self.player.read(cx).video {
+            if !self.mini && !self.pip && settings.show_player_title
+                && let Some(v) = &self.player.read(cx).video {
                     root = root.child(
                         div()
                             .absolute()
@@ -791,7 +789,6 @@ impl Render for PlayerView {
                             .child(v.title.clone()),
                     );
                 }
-            }
             root = root.child(self.render_controls(time, duration, ui, window, cx));
         }
         if let Some(m) = self.menu {

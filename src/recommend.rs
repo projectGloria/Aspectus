@@ -30,11 +30,10 @@ fn history_mark() -> u64 {
 /// without anything already watched. Empty when there's no history.
 pub fn for_you() -> Vec<Item> {
     let mark = history_mark();
-    if let Some((items, at, m)) = CACHE.lock().as_ref() {
-        if at.elapsed() < KEEP && *m == mark {
+    if let Some((items, at, m)) = CACHE.lock().as_ref()
+        && at.elapsed() < KEEP && *m == mark {
             return items.clone();
         }
-    }
     let history = crate::store::history_list("", 400);
     if history.is_empty() {
         return Vec::new();

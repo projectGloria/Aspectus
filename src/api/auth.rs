@@ -1,8 +1,17 @@
-//! Google account sign-in using YouTube's TV device flow (the same method SmartTube
-//! uses). The app opens youtube.com/activate in the default browser with the code
-//! already filled in, so the user only picks an account and allows access. The
-//! resulting token authorizes the TV Innertube client for the personal home feed,
-//! subscriptions, likes and watch history.
+//! The YouTube account: everything the app does as the signed-in user.
+//!
+//! There are two ways in. The main one is the browser sign-in ([`super::web`]): the
+//! user signs in to youtube.com in a browser window and the app keeps that session's
+//! cookies, as youtube.com itself does. The other is YouTube's TV device flow (the
+//! same method SmartTube uses): a code entered at youtube.com/activate gives an
+//! OAuth token for the TV Innertube client. That flow borrows the OAuth client of
+//! Google's own TV app, which Google can switch off at any time, so it is only
+//! offered as the alternative.
+//!
+//! Account features go through the TV token when there is one (sign-ins made before
+//! the browser became the main way keep working as they did) and through the browser
+//! session otherwise. Music picks and syncing search history exist only on the TV
+//! side.
 use super::http;
 use super::innertube::collect_items;
 use super::types::*;
@@ -87,11 +96,17 @@ fn persist(s: &Option<Stored>) {
     }
 }
 
-pub fn signed_in() -> bool {
+/// Signed in with the TV code (there is an OAuth token).
+pub fn tv_signed_in() -> bool {
     state().lock().as_ref().map(|s| !s.refresh_token.is_empty()).unwrap_or(false)
 }
 
-pub(crate) fn session_identity() -> Option<Arc<()>> {
+/// An account is available, through the browser sign-in or the TV code.
+pub fn signed_in() -> bool {
+    tv_signed_in() || super::web::connected()
+}
+
+fn tv_session_identity() -> Option<Arc<()>> {
     state()
         .lock()
         .as_ref()
@@ -99,12 +114,21 @@ pub(crate) fn session_identity() -> Option<Arc<()>> {
         .map(|s| s.session.clone())
 }
 
+/// Identifies the account session that account calls currently use, so work started
+/// for one account can tell when the user has signed out or switched.
+pub(crate) fn session_identity() -> Option<Arc<()>> {
+    tv_session_identity().or_else(super::web::session_identity)
+}
+
 pub(crate) fn is_current_session(session: &Arc<()>) -> bool {
     session_identity().is_some_and(|current| Arc::ptr_eq(&current, session))
 }
 
 pub fn account() -> Option<Account> {
-    state().lock().as_ref().and_then(|s| s.account.clone())
+    if tv_signed_in() {
+        return state().lock().as_ref().and_then(|s| s.account.clone());
+    }
+    super::web::account()
 }
 
 pub fn sign_out() {
@@ -281,6 +305,25 @@ fn tv_call_for_session(endpoint: &str, body: Value, session: Option<&Arc<()>>) -
     let token = access_token().ok_or_else(|| anyhow!("not signed in"))?;
     anyhow::ensure!(session.is_none_or(is_current_session), "YouTube account changed");
     tv_call_with(&token, endpoint, body)
+}
+
+/// An Innertube call as the signed-in account: the TV client with the TV token when
+/// there is one, otherwise the website client with the browser session. The
+/// endpoints and request bodies used here are the same for both clients; their
+/// responses differ, and the shared item parser reads both.
+fn account_call(endpoint: &str, body: Value) -> Result<Value> {
+    account_call_for_session(endpoint, body, None)
+}
+
+fn account_call_for_session(endpoint: &str, body: Value, session: Option<&Arc<()>>) -> Result<Value> {
+    if tv_signed_in() {
+        return tv_call_for_session(endpoint, body, session);
+    }
+    anyhow::ensure!(super::web::connected(), "not signed in");
+    match session {
+        Some(identity) => super::web::web_call_for_session(identity, endpoint, body),
+        None => super::web::web_call(endpoint, body),
+    }
 }
 
 fn tv_call_with(token: &str, endpoint: &str, mut body: Value) -> Result<Value> {
@@ -477,6 +520,9 @@ fn videos_only(page: Page) -> Page {
 
 /// The signed-in user's personal home feed (YouTube's own recommendations).
 pub fn home() -> Result<Page> {
+    if !tv_signed_in() {
+        return super::web::home();
+    }
     let r = tv_call("browse", json!({ "browseId": "FEwhat_to_watch" }))?;
     Ok(videos(collect_items(&r)))
 }
@@ -514,7 +560,7 @@ pub fn sync_search_history() -> Result<usize> {
 
 /// The signed-in user's subscriptions feed.
 pub fn subscriptions_feed() -> Result<Page> {
-    let r = tv_call("browse", json!({ "browseId": "FEsubscriptions" }))?;
+    let r = account_call("browse", json!({ "browseId": "FEsubscriptions" }))?;
     Ok(videos(collect_items(&r)))
 }
 
@@ -542,7 +588,7 @@ fn as_mixes(mut page: Page) -> Page {
 }
 
 pub fn browse_continue(token: &str) -> Result<Page> {
-    let r = tv_call("browse", json!({ "continuation": token }))?;
+    let r = account_call("browse", json!({ "continuation": token }))?;
     Ok(videos(collect_items(&r)))
 }
 
@@ -563,6 +609,9 @@ fn channel_id_from_params(params: &str) -> Option<String> {
 
 /// Channels the account is subscribed to (the per-channel tabs of the TV subscriptions page).
 pub fn subscribed_channels() -> Result<Vec<ChannelItem>> {
+    if !tv_signed_in() {
+        return web_subscribed_channels();
+    }
     let r = tv_call("browse", json!({ "browseId": "FEsubscriptions" }))?;
     let mut tabs = Vec::new();
     crate::api::json::find_all(&r, "tabRenderer", &mut tabs);
@@ -587,6 +636,29 @@ pub fn subscribed_channels() -> Result<Vec<ChannelItem>> {
     }
     Ok(out)
 }
+
+/// Channels the browser-signed-in account follows: the website's channel list
+/// (youtube.com/feed/channels), page by page.
+fn web_subscribed_channels() -> Result<Vec<ChannelItem>> {
+    let mut out: Vec<ChannelItem> = Vec::new();
+    let mut query = json!({ "browseId": "FEchannels" });
+    let mut cursors = std::collections::HashSet::new();
+    for _ in 0..MAX_CHANNEL_PAGES {
+        let page = collect_items(&super::web::web_call("browse", query)?);
+        for item in page.items {
+            if let Item::Channel(c) = item
+                && !out.iter().any(|known| known.id == c.id) {
+                    out.push(c);
+                }
+        }
+        let Some(token) = page.continuation.filter(|t| cursors.insert(t.clone())) else { break };
+        query = json!({ "continuation": token });
+    }
+    Ok(out)
+}
+
+/// Upper bound on pages of the website's channel list (a few thousand channels).
+const MAX_CHANNEL_PAGES: usize = 40;
 
 /// The account's subscriptions feed, following a few continuations.
 pub fn subscriptions_videos(max_pages: usize) -> Result<(Vec<VideoItem>, Option<String>)> {
@@ -666,11 +738,10 @@ pub fn sync_subscriptions() -> Result<(usize, usize)> {
     let session = session_identity();
     let key = account_key();
     let chans = subscribed_channels()?;
-    if let Some(ref sess) = session {
-        if !is_current_session(sess) {
+    if let Some(ref sess) = session
+        && !is_current_session(sess) {
             return Ok((0, 0));
         }
-    }
     let mut removed = 0;
     if let Some(key) = &key {
         let ids: Vec<String> = chans.iter().map(|c| c.id.clone()).collect();
@@ -707,19 +778,22 @@ fn note_account_subscription(channel_id: &str, on: bool) {
 
 pub fn like(video_id: &str, kind: &str) -> Result<()> {
     // kind: "like" | "dislike" | "removelike"
-    tv_call(&format!("like/{kind}"), json!({ "target": { "videoId": video_id } }))?;
+    account_call(&format!("like/{kind}"), json!({ "target": { "videoId": video_id } }))?;
     Ok(())
 }
 
 pub fn subscribe(channel_id: &str, on: bool) -> Result<()> {
     let ep = if on { "subscription/subscribe" } else { "subscription/unsubscribe" };
-    tv_call(ep, json!({ "channelIds": [channel_id] }))?;
+    account_call(ep, json!({ "channelIds": [channel_id] }))?;
     note_account_subscription(channel_id, on);
     Ok(())
 }
 
 /// The signed-in account's playlists (own and saved), incl. Watch later and Liked.
 pub fn my_playlists() -> Result<Vec<PlaylistItem>> {
+    if !tv_signed_in() {
+        return web_playlists();
+    }
     let r = tv_call("browse", json!({ "browseId": "FEplaylist_aggregation" }))?;
     let mut tiles = Vec::new();
     crate::api::json::find_all(&r, "tileRenderer", &mut tiles);
@@ -757,8 +831,60 @@ pub fn my_playlists() -> Result<Vec<PlaylistItem>> {
     Ok(out)
 }
 
+/// The browser-signed-in account's playlists: the website's playlists page
+/// (youtube.com/feed/playlists). Watch later and Liked videos are added when the
+/// page leaves them out, since the app relies on both.
+fn web_playlists() -> Result<Vec<PlaylistItem>> {
+    let mut out: Vec<PlaylistItem> = Vec::new();
+    let mut query = json!({ "browseId": "FEplaylist_aggregation" });
+    let mut cursors = std::collections::HashSet::new();
+    for _ in 0..MAX_CHANNEL_PAGES {
+        let page = collect_items(&super::web::web_call("browse", query)?);
+        for item in page.items {
+            if let Item::Playlist(p) = item
+                && !p.id.is_empty()
+                && !p.id.starts_with("RD")
+                && !out.iter().any(|known| known.id == p.id) {
+                    out.push(p);
+                }
+        }
+        let Some(token) = page.continuation.filter(|t| cursors.insert(t.clone())) else { break };
+        query = json!({ "continuation": token });
+    }
+    Ok(with_default_playlists(out))
+}
+
+fn default_playlist_title(id: &str) -> Option<String> {
+    match id {
+        "WL" => Some(crate::i18n::t("Watch later").to_string()),
+        "LL" => Some(crate::i18n::t("Liked videos").to_string()),
+        _ => None,
+    }
+}
+
+/// Puts Watch later and Liked videos first, adding whichever is missing.
+fn with_default_playlists(mut list: Vec<PlaylistItem>) -> Vec<PlaylistItem> {
+    for id in ["LL", "WL"] {
+        let existing = list.iter().position(|p| p.id == id);
+        let item = match existing {
+            Some(i) => list.remove(i),
+            None => PlaylistItem { id: id.into(), title: default_playlist_title(id).unwrap_or_default(), ..Default::default() },
+        };
+        list.insert(0, item);
+    }
+    list
+}
+
 /// A playlist as the signed-in account sees it (works for private / unlisted ones).
 pub fn playlist(playlist_id: &str) -> Result<PlaylistPage> {
+    if !tv_signed_in() {
+        let r = super::web::web_call("browse", json!({ "browseId": format!("VL{playlist_id}") }))?;
+        let mut page = super::innertube::playlist_page(playlist_id, &r);
+        if page.info.title.is_empty() {
+            page.info.title = default_playlist_title(playlist_id).unwrap_or_default();
+        }
+        return Ok(page);
+    }
     let r = tv_call("browse", json!({ "browseId": format!("VL{playlist_id}") }))?;
     let page = videos_only(collect_items(&r));
     let mut info = PlaylistItem { id: playlist_id.to_string(), ..Default::default() };
@@ -802,7 +928,7 @@ pub(crate) fn set_account_playlist_saved(session: &Arc<()>, playlist_id: &str, v
 }
 
 fn edit_playlist(playlist_id: &str, actions: Value, session: Option<&Arc<()>>) -> Result<()> {
-    let r = tv_call_for_session(
+    let r = account_call_for_session(
         "browse/edit_playlist",
         json!({ "playlistId": playlist_id, "actions": actions }),
         session,
@@ -826,7 +952,7 @@ pub(crate) fn account_playlist_contains(session: &Arc<()>, playlist_id: &str, vi
     let mut query = json!({ "browseId": format!("VL{playlist_id}") });
     let mut cursors = std::collections::HashSet::new();
     loop {
-        let response = tv_call_for_session("browse", query, Some(session))?;
+        let response = account_call_for_session("browse", query, Some(session))?;
         let page = collect_items(&response);
         if page.items.iter().any(|item| matches!(item, Item::Video(video) if video.id == video_id)) {
             return Ok(true);
@@ -862,7 +988,7 @@ pub fn send_live_chat(channel_id: &str, video_id: &str, message: &str) -> Result
     let b64 = base64::engine::general_purpose::STANDARD;
     let params = b64.encode(crate::api::http::urlencode(&b64.encode(&buf)));
     let client_id = format!("st{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    let r = tv_call(
+    let r = account_call(
         "live_chat/send_message",
         json!({ "params": params, "clientMessageId": client_id, "richMessage": { "textSegments": [{ "text": message }] } }),
     )?;
@@ -894,5 +1020,32 @@ mod account_switch_tests {
         let (remove, record) = plan_account_switch(None, "@me", &ids(&["UCa"]));
         assert!(remove.is_empty());
         assert_eq!(record.channels, ids(&["UCa"]));
+    }
+}
+
+#[cfg(test)]
+mod web_account_tests {
+    use super::{PlaylistItem, with_default_playlists};
+
+    fn playlist(id: &str, title: &str) -> PlaylistItem {
+        PlaylistItem { id: id.into(), title: title.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn watch_later_and_liked_come_first_and_are_never_missing() {
+        let list = with_default_playlists(vec![playlist("PLa", "Road trip"), playlist("LL", "Liked videos (12)")]);
+        let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["WL", "LL", "PLa"]);
+        assert_eq!(list[1].title, "Liked videos (12)", "a playlist the page listed keeps its own title");
+        assert!(!list[0].title.is_empty());
+    }
+
+    #[test]
+    fn without_any_sign_in_account_calls_say_so() {
+        if super::signed_in() {
+            return;
+        }
+        let err = super::like("dQw4w9WgXcQ", "like").unwrap_err();
+        assert!(format!("{err:#}").contains("not signed in"), "{err:#}");
     }
 }

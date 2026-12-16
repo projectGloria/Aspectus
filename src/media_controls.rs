@@ -1,5 +1,7 @@
 use crate::player::controller::{Player, PlayerHandle, player};
 use futures::{StreamExt, channel::mpsc};
+use std::cell::RefCell;
+use std::rc::Rc;
 use gpui_kit::{App, Entity, Subscription, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Foundation::TypedEventHandler;
@@ -58,12 +60,22 @@ impl Published {
     }
 }
 
-fn observe_player(active: &Entity<Player>, transport: &SystemMediaTransportControls, cx: &mut App) -> Subscription {
+/// The media controls of the main window, shared by every closure that uses them.
+/// Quitting empties it, which releases the COM object while COM is still running: the
+/// closures themselves are only dropped with the app, after the Windows platform has
+/// shut COM down, and releasing it then reads freed memory and crashes the exit.
+type Slot = Rc<RefCell<Option<SystemMediaTransportControls>>>;
+
+fn observe_player(active: &Entity<Player>, slot: &Slot, cx: &mut App) -> Subscription {
     let mut published = Published::default();
-    let _ = published.update(transport, active.read(cx));
-    let transport = transport.clone();
+    if let Some(transport) = slot.borrow().as_ref() {
+        let _ = published.update(transport, active.read(cx));
+    }
+    let slot = slot.clone();
     cx.observe(active, move |entity, cx| {
-        let _ = published.update(&transport, entity.read(cx));
+        if let Some(transport) = slot.borrow().as_ref() {
+            let _ = published.update(transport, entity.read(cx));
+        }
     })
 }
 
@@ -77,17 +89,17 @@ pub(crate) fn init(window: &Window, cx: &mut App) {
     };
     let (send, mut buttons) = mpsc::unbounded();
     let handler = TypedEventHandler::<SystemMediaTransportControls, SystemMediaTransportControlsButtonPressedEventArgs>::new(move |_, event| {
-        if let Some(event) = event.as_ref() {
-            if let Ok(button) = event.Button() {
+        if let Some(event) = event.as_ref()
+            && let Ok(button) = event.Button() {
                 let _ = send.unbounded_send(button);
             }
-        }
         Ok(())
     });
     let Ok(token) = transport.ButtonPressed(&handler) else { return };
+    let slot: Slot = Rc::new(RefCell::new(Some(transport)));
     let active = player(cx);
-    let mut binding = (active.entity_id(), observe_player(&active, &transport, cx));
-    let observed = transport.clone();
+    let mut binding = (active.entity_id(), observe_player(&active, &slot, cx));
+    let observed = slot.clone();
     cx.observe_global::<PlayerHandle>(move |cx| {
         let active = player(cx);
         if binding.0 != active.entity_id() {
@@ -96,7 +108,7 @@ pub(crate) fn init(window: &Window, cx: &mut App) {
     }).detach();
     cx.spawn(async move |cx| {
         while let Some(button) = buttons.next().await {
-            let _ = cx.update(|cx| player(cx).update(cx, |p, cx| {
+            cx.update(|cx| player(cx).update(cx, |p, cx| {
                 if p.video.is_none() {
                     return;
                 }
@@ -121,8 +133,11 @@ pub(crate) fn init(window: &Window, cx: &mut App) {
         }
     }).detach();
     cx.on_app_quit(move |_| {
-        let _ = transport.RemoveButtonPressed(token);
-        let _ = transport.SetIsEnabled(false);
+        // take it out: dropping it here releases it while COM still runs
+        if let Some(transport) = slot.borrow_mut().take() {
+            let _ = transport.RemoveButtonPressed(token);
+            let _ = transport.SetIsEnabled(false);
+        }
         std::future::ready(())
     }).detach();
 }

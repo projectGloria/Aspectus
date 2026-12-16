@@ -649,24 +649,19 @@ impl SettingsPage {
             pill("acct-in", Some("circle-user"), "Sign in", cx).on_click(|_, window, cx| crate::ui::app::open_sign_in(window, cx))
         };
         let account_desc = account.map(|a| a.name).unwrap_or_else(|| t("Personal recommendations, subscriptions, likes and history").into());
+        // signed in with the TV code only (from before the browser became the way in):
+        // offer the browser session as well, which plays age-restricted videos and
+        // keeps working if Google turns the TV code sign-in off
+        let tv_only = crate::api::auth::tv_signed_in() && !crate::api::web::connected();
         card(cx)
             .child(row_text(t("YouTube account"), &account_desc, account_ctl, cx))
-            .child({
-                let (desc, ctl) = match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
-                    Some(name) => (
-                        tf!("Connected as {0}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices", name),
-                        pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
-                    ),
-                    None if crate::api::auth::signed_in() => (
-                        "Your YouTube sign-in already does this: videos you watch here show in your YouTube history and resume on your phone. A browser session is a fallback for when that stops working".to_string(),
-                        pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
-                    ),
-                    None => (
-                        "Sign in through your browser so videos you watch here show in your YouTube history and resume on your phone. It also plays age-restricted videos and ones YouTube shows a bot check for".to_string(),
-                        pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
-                    ),
-                };
-                row("YouTube watch history", &desc, ctl, cx)
+            .when(tv_only, |card| {
+                card.child(row(
+                    "Browser sign-in",
+                    "You're signed in with a TV code. Signing in through your browser as well plays age-restricted videos and ones YouTube shows a bot check for, and keeps you signed in if the TV code sign-in stops working",
+                    pill("web-in", Some("circle-user"), "Sign in", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                    cx,
+                ))
             })
             .child(row(
                 "App language",
@@ -1186,7 +1181,7 @@ impl SettingsPage {
                         })
                     })
                     .await;
-                    let _ = cx.update(|cx| toast(cx, out.unwrap_or_else(|| "yt-dlp not found".into())));
+                    cx.update(|cx| toast(cx, out.unwrap_or_else(|| "yt-dlp not found".into())));
                 })
                 .detach();
             }), cx))
@@ -1214,7 +1209,7 @@ impl SettingsPage {
                 } else if self.ytdlp_version.is_some() {
                     div().into_any_element()
                 } else {
-                    pill("get-ytdlp", Some("download"), &tf!("Get yt-dlp ({0})", crate::downloads::YTDLP_SIZE), cx)
+                    pill("get-ytdlp", Some("download"), tf!("Get yt-dlp ({0})", crate::downloads::YTDLP_SIZE), cx)
                         .on_click(|_, _, cx| crate::downloads::fetch_ytdlp(cx))
                         .into_any_element()
                 },
@@ -1230,7 +1225,7 @@ impl SettingsPage {
                 if let Some(f) = crate::downloads::ffmpeg_fetch() {
                     fetch_progress("ffmpeg-prog", f, cx)
                 } else if self.ffmpeg_found == Some(false) {
-                    pill("get-ffmpeg", Some("download"), &tf!("Get FFmpeg ({0})", crate::downloads::FFMPEG_SIZE), cx)
+                    pill("get-ffmpeg", Some("download"), tf!("Get FFmpeg ({0})", crate::downloads::FFMPEG_SIZE), cx)
                         .on_click(|_, _, cx| crate::downloads::fetch_ffmpeg(cx))
                         .into_any_element()
                 } else {
@@ -1263,7 +1258,7 @@ impl SettingsPage {
                                 if let Ok(Ok(Some(paths))) = rx.await {
                                     for path in paths {
                                         let res = blocking(move || crate::import::import_file(&path)).await;
-                                        let _ = cx.update(|cx| {
+                                        cx.update(|cx| {
                                             match res {
                                                 Ok(r) => toast(cx, r.to_string()),
                                                 Err(e) => toast(cx, tf!("Import failed: {0}", e)),
@@ -1335,7 +1330,7 @@ fn export_button(id: &'static str, name: &'static str, kind: ExportKind, cx: &Ap
                     ExportKind::Subs => crate::import::export_subscriptions(&p2),
                 })
                 .await;
-                let _ = cx.update(|cx| match res {
+                cx.update(|cx| match res {
                     Ok(_) => toast(cx, tf!("Exported to {0}", path.display())),
                     Err(e) => toast(cx, tf!("Export failed: {0}", e)),
                 });
